@@ -999,6 +999,95 @@ def _create_gnd_vias(simplified_path, coord, config, layer_names, spacing_mm, gn
     return gnd_vias
 
 
+def _drop_colliding_gnd_vias(gnd_vias, own_segs, pcb_data, config, gnd_net_id):
+    """#318's blindness, applied to the companion GND vias nobody re-checked.
+
+    `_create_gnd_vias` computes each companion via from pure geometry -- a
+    perpendicular offset from the centreline plus an along-heading offset -- and
+    the only clearance arithmetic in it (#491) is against the pair's own P/N
+    VIAS. Nothing checks it against a TRACK. The pair's own legs are the ones
+    that bite, for exactly the reason #318 gives for the partner neck: the whole
+    pair is assembled in ONE commit, so the leg the via lands on is not on the
+    board when the via is placed and pcb_data cannot see it.
+
+    Measured on gnss-teseo4-v2, a 4-terminal 3-leg CAN pair: the companion GND
+    via for the layer change at (143.2, 98.2) landed at (143.9778, 97.3539),
+    0.1555 mm from the centreline of the pair's own /..CAN2_N leg at x=144.1333
+    -- 0.2461 mm of copper OVERLAP against a required 0.5794 mm, so the via sat
+    INSIDE the track. KiCad calls it `shorting_items` and the board joins GND to
+    CAN2_N. It reproduced on every run of that board.
+
+    A colliding companion via is DROPPED, not moved. That matches what this
+    project's other GND-return-via placer already does -- add_gnd_vias.py
+    searches 24 directions and gives up with `skipped_no_space` -- and it is the
+    conservative half of the trade: a missing return via costs return-path
+    quality on one layer change, and a placed one costs a shorted board.
+
+    Checked against the pass's own emitted copper AND the board's existing
+    copper, on every layer the via spans, excluding GND itself (a GND via is
+    allowed to touch GND copper -- that is what it is for).
+    """
+    if not gnd_vias:
+        return gnd_vias, []
+    from pcb_modification import _seg_seg_min_dist
+
+    existing = []
+    for seg in (getattr(pcb_data, 'segments', None) or []):
+        if seg.net_id != gnd_net_id:
+            existing.append(seg)
+    candidates = list(own_segs or []) + existing
+
+    # DROP ON OVERLAP, REPORT ON CLEARANCE -- and the difference is not
+    # pedantry, it is the whole trade. Dropping every via that is merely inside
+    # clearance costs this board 8 DRC errors (69 -> 77, track_width 7 -> 19):
+    # two fewer obstacles changes what the later general route pass does, and it
+    # necks more copper. Dropping only the vias that actually SHORT costs
+    # nothing and is the defect being fixed. A companion via that is 0.019 mm
+    # inside clearance of a foreign track is a clearance violation like any
+    # other on this board and is reported for a human to judge; a companion via
+    # INSIDE a track joins two nets and can never be judged acceptable.
+    kept, dropped, near = [], [], []
+    for via in gnd_vias:
+        short_at = via.size / 2.0
+        clear_at = short_at + config.clearance
+        hit = worst = None
+        for seg in candidates:
+            if seg.net_id == gnd_net_id:
+                continue
+            # A through via spans every layer, so the segment's layer does not
+            # narrow the test -- unlike the partner neck, which is per layer.
+            d = _seg_seg_min_dist(via.x, via.y, via.x, via.y,
+                                  seg.start_x, seg.start_y, seg.end_x, seg.end_y)
+            if d < short_at + seg.width / 2.0 - 1e-9:
+                hit = (seg, d, short_at + seg.width / 2.0)
+                break
+            if d < clear_at + seg.width / 2.0 - 1e-9:
+                if worst is None or d < worst[1]:
+                    worst = (seg, d, clear_at + seg.width / 2.0)
+        if hit:
+            dropped.append((via,) + hit)
+        else:
+            kept.append(via)
+            if worst:
+                near.append((via,) + worst)
+
+    if dropped:
+        print(f"  GND return vias: dropped {len(dropped)} of {len(gnd_vias)} "
+              f"-- copper OVERLAP with a foreign track, which is a SHORT")
+        for via, seg, d, need in dropped:
+            print(f"    ({via.x:.4f}, {via.y:.4f}) is {d:.4f} mm from a "
+                  f"{seg.width:.4f} mm track on {seg.layer} (net {seg.net_id}); "
+                  f"overlap {need - d:.4f} mm")
+    if near:
+        print(f"  GND return vias: {len(near)} kept but inside clearance of a "
+              f"foreign track (a DRC violation, NOT a short -- reported, not dropped)")
+        for via, seg, d, need in near:
+            print(f"    ({via.x:.4f}, {via.y:.4f}) is {d:.4f} mm from a "
+                  f"{seg.width:.4f} mm track on {seg.layer} (net {seg.net_id}); "
+                  f"needs {need:.4f} mm")
+    return kept, dropped
+
+
 def _make_route_data(pose_path, p_src_x, p_src_y, n_src_x, n_src_y,
                      p_tgt_x, p_tgt_y, n_tgt_x, n_tgt_y,
                      src_dir_x, src_dir_y, tgt_dir_x, tgt_dir_y,
@@ -4424,6 +4513,11 @@ def route_diff_pair_with_obstacles(pcb_data: PCBData, diff_pair: DiffPairNet,
     gnd_vias = _create_gnd_vias(
         simplified_path, coord, config, layer_names, spacing_mm, gnd_net_id, gnd_via_dirs
     )
+    # ...and then check them, which nothing did until now. The pair's own legs
+    # are assembled in this same commit, so pcb_data cannot see them -- the same
+    # blindness #318 fixes for the partner neck three lines above.
+    gnd_vias, _ = _drop_colliding_gnd_vias(gnd_vias, new_segments, pcb_data,
+                                           config, gnd_net_id)
     new_vias.extend(gnd_vias)
 
     # Convert float paths back to grid format for return value

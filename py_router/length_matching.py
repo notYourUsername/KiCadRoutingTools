@@ -2831,12 +2831,17 @@ def apply_meanders_to_diff_pair(
 
         # Recreate GND vias for multi-layer routes
         if not is_single_layer and config.gnd_via_enabled:
-            from diff_pair_routing import _create_gnd_vias
+            from diff_pair_routing import _create_gnd_vias, _drop_colliding_gnd_vias
             gnd_net_id = result.get('gnd_net_id')
             gnd_via_dirs = result.get('gnd_via_dirs', [])
             gnd_vias = _create_gnd_vias(
                 new_centerline_grid, coord, config, layer_names, spacing_mm, gnd_net_id, gnd_via_dirs
             )
+            # Same check as the emission path: a re-matched route moves the
+            # centreline, so a companion via that was clear before can land
+            # inside a track now. Both placers or neither.
+            gnd_vias, _ = _drop_colliding_gnd_vias(gnd_vias, new_segments, pcb_data,
+                                                   config, gnd_net_id)
             new_vias.extend(gnd_vias)
 
         # Calculate actual routed length from P segments (includes connectors and via barrels)
