@@ -52,7 +52,10 @@ def _add_free_via_positions(obstacles, pcb_data, net_ids: List[int], config):
     net_id_set = set(net_ids)
     for v in pcb_data.vias:
         if v.net_id in net_id_set:
-            free_via_positions.append(coord.to_grid(v.x, v.y))
+            vtype = getattr(v, 'via_type', 'through') or 'through'
+            vlys = v.layers or []
+            if vtype == 'through' and (not vlys or ('F.Cu' in vlys and 'B.Cu' in vlys)):
+                free_via_positions.append(coord.to_grid(v.x, v.y))
     if free_via_positions:
         obstacles.add_free_vias_batch(free_via_positions)
 

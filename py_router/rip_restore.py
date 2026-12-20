@@ -29,7 +29,7 @@ from __future__ import annotations
 import math
 from typing import List, Optional, Tuple
 
-from kicad_parser import PCBData
+from kicad_parser import PCBData, sort_copper_layers, via_layer_span
 from routing_config import GridRouteConfig
 
 
@@ -62,6 +62,16 @@ def _copper_conflicts(pcb_data: PCBData, config: GridRouteConfig,
             return config.stack_clearance(v)
         return v
 
+    cu = sort_copper_layers(getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None) or [])
+    span_cache = {}
+
+    def _span(v):
+        sp = span_cache.get(id(v))
+        if sp is None:
+            sp = via_layer_span(v, cu)
+            span_cache[id(v)] = sp
+        return sp
+
     for cand in segments:
         c_clr_half = cand.width / 2
         for s in pcb_data.segments:
@@ -75,18 +85,25 @@ def _copper_conflicts(pcb_data: PCBData, config: GridRouteConfig,
         for v in pcb_data.vias:
             if v.net_id in own_ids:
                 continue
+            if cu and cand.layer not in _span(v):
+                continue
             need = c_clr_half + v.size / 2 + _pair_clr(cand.net_id, v.net_id, cand.layer)
             if any(math.hypot(px - v.x, py - v.y) < need for px, py in _seg_points(cand)):
                 return True
     for cv in vias:
+        cv_span = _span(cv) if cu else None
         for v in pcb_data.vias:
             if v.net_id in own_ids:
+                continue
+            if cu and not (cv_span & _span(v)):
                 continue
             need = cv.size / 2 + v.size / 2 + _pair_clr(cv.net_id, v.net_id)
             if math.hypot(cv.x - v.x, cv.y - v.y) < need:
                 return True
         for s in pcb_data.segments:
             if s.net_id in own_ids:
+                continue
+            if cu and s.layer not in cv_span:
                 continue
             need = cv.size / 2 + s.width / 2 + _pair_clr(cv.net_id, s.net_id, s.layer)
             if point_to_segment_distance(cv.x, cv.y, s.start_x, s.start_y,

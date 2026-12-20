@@ -60,12 +60,14 @@ from net_queries import (
 from impedance import calculate_layer_widths_for_impedance, print_impedance_routing_plan
 from pcb_modification import add_route_to_pcb_data, remove_route_from_pcb_data
 from obstacle_map import (
-    build_base_obstacle_map, add_net_stubs_as_obstacles, add_net_pads_as_obstacles,
+    build_base_obstacle_map, populate_hdi_via_maps, add_net_stubs_as_obstacles, add_net_pads_as_obstacles,
     add_net_vias_as_obstacles, add_same_net_via_clearance,
     get_net_bounds,
     add_connector_region_via_blocking, add_diff_pair_own_stubs_as_obstacles,
-    draw_exclusion_zones_debug, add_vias_list_as_obstacles, add_segments_list_as_obstacles
+    draw_exclusion_zones_debug, add_vias_list_as_obstacles, add_segments_list_as_obstacles,
+    resolve_power_zone_patterns, count_matching_power_zones
 )
+from hdi_snap import snap_concentric_hdi_microvias
 from obstacle_costs import (
     add_stub_proximity_costs, compute_track_proximity_for_net,
     merge_track_proximity_costs, add_cross_layer_tracks
@@ -106,6 +108,27 @@ from terminal_colors import RED, GREEN, YELLOW, RESET
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'rust_router')))
 import rust_alloc  # noqa: E402,F401  # issue #419: set MIMALLOC_PURGE_DELAY before grid_router loads
 from grid_router import GridObstacleMap, GridRouter
+
+
+def _resolve_diff_enable_layer_switch(
+    hdi_1n1: bool,
+    no_stub_layer_swap: bool = False,
+    allow_stub_layer_swap: bool = False,
+) -> Tuple[bool, Optional[str]]:
+    """Resolve stub layer swap setting for differential pair routing.
+
+    In 1+N+1 HDI mode (`hdi_1n1=True`), stub layer swap defaults OFF unless
+    `--allow-stub-layer-swap` is explicitly passed. Legacy (`hdi_1n1=False`)
+    preserves the existing default (ON unless `--no-stub-layer-swap`).
+    """
+    if no_stub_layer_swap:
+        return False, None
+    if hdi_1n1 and not allow_stub_layer_swap:
+        return False, (
+            "HDI 1+N+1 mode: defaulting stub layer swap OFF "
+            "(pass --allow-stub-layer-swap to override)"
+        )
+    return True, None
 
 
 def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[str],
@@ -157,7 +180,7 @@ def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[st
                 polarity_swap_nets: Optional[List[str]] = None,
                 max_rip_up_count: int = defaults.MAX_RIPUP,
                 max_setback_angle: float = defaults.DIFF_PAIR_MAX_SETBACK_ANGLE,
-                enable_layer_switch: bool = True,
+                enable_layer_switch: Optional[bool] = None,
                 crossing_layer_check: bool = True,
                 can_swap_to_top_layer: bool = False,
                 swappable_net_patterns: Optional[List[str]] = None,
@@ -197,7 +220,12 @@ def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[st
                 pcb_data=None,
                 net_clearances: dict = None,
                 cancel_check=None,
-                progress_callback=None) -> Tuple[int, int, float]:
+                progress_callback=None,
+                hdi_1n1: bool = False,
+                microvia_size: float = 0.25,
+                microvia_drill: float = 0.10,
+                protect_power_zones: Optional[List[str]] = None,
+                protect_power_zones_margin: float = 0.07) -> Tuple[int, int, float]:
     """
     Route differential pairs using the Rust router.
 
@@ -496,7 +524,19 @@ def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[st
         diff_chamfer_extra=diff_chamfer_extra,
         diff_pair_intra_match=diff_pair_intra_match,
         ac_couple_match=ac_couple_match,
+        hdi_1n1=hdi_1n1,
+        microvia_size=microvia_size,
+        microvia_drill=microvia_drill,
+        board_copper_layers=list(
+            getattr(pcb_data.board_info, 'copper_layers', None) or []
+        ),
+        protect_power_zones=list(protect_power_zones) if protect_power_zones else [],
+        protect_power_zones_margin=protect_power_zones_margin,
     )
+    if enable_layer_switch is None:
+        enable_layer_switch, _ls_msg = _resolve_diff_enable_layer_switch(hdi_1n1)
+        if _ls_msg:
+            print(_ls_msg)
     if direction_order is not None:
         config_kwargs['direction_order'] = direction_order
     if layer_widths:
@@ -841,6 +881,19 @@ def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[st
     base_obstacles = build_base_obstacle_map(pcb_data, config, all_net_ids_to_route,
                                              net_clearances=net_clearances,
                                              progress_callback=progress_callback)
+    if config.hdi_1n1:
+        populate_hdi_via_maps(base_obstacles, pcb_data, config, GridCoord(config.grid_step),
+                              excluded_net_ids=all_net_ids_to_route)
+        print(f"HDI 1+N+1 mode enabled for diff pairs (microvia {config.microvia_size}/{config.microvia_drill} mm, "
+              f"buried/core via {config.via_size}/{config.via_drill} mm)")
+    if config.protect_power_zones:
+        _pz_matched = count_matching_power_zones(
+            pcb_data, config.protect_power_zones, layers=config.layers,
+            exclude_net_ids=set(all_net_ids_to_route)
+        )
+        print(f"Power-zone protection: {len(config.protect_power_zones)} pattern(s), "
+              f"{_pz_matched} matching copper zone(s) protected "
+              f"(margin={config.protect_power_zones_margin}mm)")
     base_elapsed = time.time() - base_start
     print(f"Base obstacle map built in {base_elapsed:.2f}s")
     if debug_memory:
@@ -868,6 +921,10 @@ def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[st
                                                        diff_pair_extra_clearance,
                                                        net_clearances=net_clearances,
                                                        progress_callback=progress_callback)
+    if config.hdi_1n1:
+        populate_hdi_via_maps(diff_pair_base_obstacles, pcb_data, config, GridCoord(config.grid_step),
+                              excluded_net_ids=all_net_ids_to_route,
+                              extra_clearance=diff_pair_extra_clearance)
     dp_base_elapsed = time.time() - dp_base_start
     print(f"Diff pair obstacle map built in {dp_base_elapsed:.2f}s")
     if debug_memory:
@@ -920,10 +977,16 @@ def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[st
                         progress_callback(
                             0, 0, f"Building diff-pair obstacle map "
                                   f"(width {geom[0]} / gap {geom[1]})...")
-                    diff_pair_base_obstacles_by_geom[geom] = build_base_obstacle_map(
-                        pcb_data, replace(config, track_width=geom[0], diff_pair_gap=geom[1]),
+                    _gcfg = replace(config, track_width=geom[0], diff_pair_gap=geom[1])
+                    _gm = build_base_obstacle_map(
+                        pcb_data, _gcfg,
                         all_net_ids_to_route, _ec, net_clearances=net_clearances,
                         progress_callback=progress_callback)
+                    if config.hdi_1n1:
+                        populate_hdi_via_maps(_gm, pcb_data, _gcfg, GridCoord(_gcfg.grid_step),
+                                              excluded_net_ids=all_net_ids_to_route,
+                                              extra_clearance=_ec)
+                    diff_pair_base_obstacles_by_geom[geom] = _gm
             if len(set(pair_diff_geom.values())) > 1:
                 print(f"  #435: {len(diff_pair_base_obstacles_by_geom)} distinct diff-pair "
                       f"geometries across {len(pair_diff_geom)} pair(s).")
@@ -1472,6 +1535,28 @@ def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[st
         summary['impedance_width_clamped'] = impedance_width_clamped
     print(f"JSON_SUMMARY: {json.dumps(summary)}")
 
+    # Snap slightly off-center HDI microvias concentrically onto same-net buried core vias
+    if config.hdi_1n1:
+        _cu_layers = getattr(pcb_data.board_info, 'copper_layers', None) or config.layers
+        _new_vias = [v for r in results for v in r.get('new_vias', ())]
+        if all_swap_vias:
+            _new_vias.extend(all_swap_vias)
+        _new_segs = [s for r in results for s in r.get('new_segments', ())]
+        if all_swap_segments:
+            _new_segs.extend(all_swap_segments)
+        _all_target_vias = list(pcb_data.vias)
+        _seen_vid = {id(v) for v in _all_target_vias}
+        for _v in _new_vias:
+            if id(_v) not in _seen_vid:
+                _all_target_vias.append(_v)
+                _seen_vid.add(id(_v))
+        _snap_stats = snap_concentric_hdi_microvias(
+            _new_vias, _new_segs, _cu_layers, target_vias=_all_target_vias
+        )
+        if _snap_stats['snapped_vias'] > 0:
+            print(f"HDI concentric snap: snapped {_snap_stats['snapped_vias']} microvia(s) "
+                  f"and moved {_snap_stats['moved_endpoints']} segment endpoint(s)")
+
     # Write output file or return results for direct application
     if return_results:
         # Return results data for direct application (e.g., KiCad plugin).
@@ -1715,6 +1800,12 @@ Examples:
                         help="Via outer diameter in mm (default: the board Default net-class via, else 0.5)")
     parser.add_argument("--via-drill", type=float, default=None,
                         help="Via drill size in mm (default: the board Default net-class via drill, else 0.3)")
+    parser.add_argument("--hdi-1n1", action="store_true", default=False,
+                        help="Enable opt-in 1+N+1 HDI blind laser microvia + buried core via routing.")
+    parser.add_argument("--microvia-size", type=float, default=0.25,
+                        help="Blind laser microvia outer diameter in mm for --hdi-1n1 (default: 0.25).")
+    parser.add_argument("--microvia-drill", type=float, default=0.10,
+                        help="Blind laser microvia drill diameter in mm for --hdi-1n1 (default: 0.10).")
 
     # Router algorithm parameters
     parser.add_argument("--grid-step", type=float, default=defaults.GRID_STEP,
@@ -1750,6 +1841,12 @@ Examples:
                         help="Keep routed tracks out of polygons drawn on a User layer (issue #27)")
     parser.add_argument("--keepout-layer", type=str, default=defaults.KEEPOUT_LAYER,
                         help=f"User layer the keepout polygons are drawn on (default: {defaults.KEEPOUT_LAYER})")
+    parser.add_argument("--protect-power-zones", nargs="*", default=None,
+                        help="Net names/globs whose copper zones are protected as track-only keepouts")
+    parser.add_argument("--protect-power-zones-plan", type=str, default=None,
+                        help="Path to plan.json; loads current.nets keys as protected power zone net names")
+    parser.add_argument("--protect-power-zones-margin", type=float, default=0.07,
+                        help="Margin (mm) outside protected power zone polygons (default: 0.07)")
 
     # Stub proximity penalty
     parser.add_argument("--stub-proximity-radius", type=float, default=defaults.STUB_PROXIMITY_RADIUS,
@@ -1784,7 +1881,9 @@ Examples:
                              "an endpoint can compensate, e.g. FPGA generic I/O; never USB); "
                              "pass '*' to allow all pairs. Same matcher as --nets.")
     parser.add_argument("--no-stub-layer-swap", action="store_true",
-                        help="Disable stub layer switching optimization (enabled by default)")
+                        help="Disable stub layer switching optimization (enabled by default; auto-disabled under --hdi-1n1)")
+    parser.add_argument("--allow-stub-layer-swap", action="store_true",
+                        help="Explicitly allow stub layer switching when --hdi-1n1 is enabled")
     parser.add_argument("--no-crossing-layer-check", action="store_true",
                         help="Count crossings regardless of layer overlap (by default, only same-layer crossings count)")
     parser.add_argument("--no-gnd-vias", action="store_true",
@@ -2080,6 +2179,12 @@ Examples:
                   f"(mm: {_classes}); diff-pair routing respects cross-class max(A,B). "
                   f"Override with --net-clearances.")
 
+    _enable_layer_switch, _ls_msg = _resolve_diff_enable_layer_switch(
+        args.hdi_1n1, args.no_stub_layer_swap, args.allow_stub_layer_swap
+    )
+    if _ls_msg:
+        print(_ls_msg)
+
     batch_route_diff_pairs(args.input_file, args.output_file, net_names,
                 net_clearances=_net_clearances_map,
                 direction_order=args.direction,
@@ -2108,6 +2213,10 @@ Examples:
                 bus_min_nets=args.bus_min_nets,
                 keepout_enabled=args.keepout,
                 keepout_layer=args.keepout_layer,
+                protect_power_zones=resolve_power_zone_patterns(
+                    args.protect_power_zones, args.protect_power_zones_plan
+                ),
+                protect_power_zones_margin=args.protect_power_zones_margin,
                 stub_proximity_radius=args.stub_proximity_radius,
                 stub_proximity_cost=args.stub_proximity_cost,
                 via_proximity_cost=args.via_proximity_cost,
@@ -2126,7 +2235,7 @@ Examples:
                 max_rip_up_count=args.max_ripup,
                 ripup_blocker_select=args.ripup_blocker_select,
                 max_setback_angle=args.max_setback_angle,
-                enable_layer_switch=not args.no_stub_layer_swap,
+                enable_layer_switch=_enable_layer_switch,
                 crossing_layer_check=not args.no_crossing_layer_check,
                 can_swap_to_top_layer=args.can_swap_to_top_layer,
                 swappable_net_patterns=args.swappable_nets,
@@ -2157,7 +2266,10 @@ Examples:
                 mps_segment_intersection=args.mps_segment_intersection,
                 keep_input_copper=args.keep_input_copper,
                 schematic_dir=args.schematic_dir,
-                add_teardrops=args.add_teardrops)
+                add_teardrops=args.add_teardrops,
+                hdi_1n1=args.hdi_1n1,
+                microvia_size=args.microvia_size,
+                microvia_drill=args.microvia_drill)
 
     # Make the output project's DRC design rules consistent with the floors we
     # just routed to (issue #160), mirroring route.py, so a manual DRC in KiCad

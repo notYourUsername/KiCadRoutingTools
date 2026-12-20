@@ -10,7 +10,7 @@ import os
 
 from typing import Dict, List, Optional, Tuple, TYPE_CHECKING
 
-from kicad_parser import PCBData
+from kicad_parser import PCBData, sort_copper_layers, via_layer_span
 # E3: the one guarded squared-distance kernel (length_sq < 1e-10 degenerate guard).
 from geometry_utils import point_to_segment_dist_sq as _pt_seg_dist_sq
 from routing_config import GridRouteConfig, DiffPairNet
@@ -402,7 +402,17 @@ def _saved_route_colliders(saved_result: dict, pcb_data: PCBData,
             seen.add(id(obj))
             hits.append((kind, obj))
 
-    # Restored segments vs other-net segments (same layer) and vias (all layers).
+    cu = sort_copper_layers(getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None) or [])
+    span_cache: Dict[int, set] = {}
+
+    def _span(v):
+        sp = span_cache.get(id(v))
+        if sp is None:
+            sp = via_layer_span(v, cu)
+            span_cache[id(v)] = sp
+        return sp
+
+    # Restored segments vs other-net segments (same layer) and vias (spanning layer).
     for s in segs:
         hw = s.width / 2.0
         for o in o_segs:
@@ -415,6 +425,8 @@ def _saved_route_colliders(saved_result: dict, pcb_data: PCBData,
                 if first_only:
                     return hits
         for v in o_vias:
+            if cu and s.layer not in _span(v):
+                continue
             thr = hw + v.size / 2.0 + clearance
             if _pt_seg_dist_sq(v.x, v.y, s.start_x, s.start_y,
                                s.end_x, s.end_y) < thr * thr:
@@ -425,13 +437,18 @@ def _saved_route_colliders(saved_result: dict, pcb_data: PCBData,
     # Restored vias (span layers) vs other-net vias and segments.
     for vv in vias:
         vr = vv.size / 2.0
+        vv_span = _span(vv) if cu else None
         for v in o_vias:
+            if cu and not (vv_span & _span(v)):
+                continue
             thr = vr + v.size / 2.0 + clearance
             if (vv.x - v.x) ** 2 + (vv.y - v.y) ** 2 < thr * thr:
                 _hit('via', v)
                 if first_only:
                     return hits
         for o in o_segs:
+            if cu and o.layer not in vv_span:
+                continue
             thr = vr + o.width / 2.0 + clearance
             if _pt_seg_dist_sq(vv.x, vv.y, o.start_x, o.start_y,
                                o.end_x, o.end_y) < thr * thr:

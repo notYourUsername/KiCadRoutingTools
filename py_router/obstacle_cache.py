@@ -263,6 +263,10 @@ class NetObstacleData:
     # EXCLUSIVELY for dynamic copper, so an unbalanced stamp doesn't just leak
     # cells, it makes small vias legal where they aren't (audit-enforced).
     blocked_vias_small: np.ndarray = field(default_factory=lambda: np.empty((0, 2), dtype=np.int32))
+    # Opt-in 1+N+1 HDI span-specific via blocks (empty when hdi_1n1 is False)
+    hdi_micro_top: np.ndarray = field(default_factory=lambda: np.empty((0, 2), dtype=np.int32))
+    hdi_micro_bot: np.ndarray = field(default_factory=lambda: np.empty((0, 2), dtype=np.int32))
+    hdi_buried: np.ndarray = field(default_factory=lambda: np.empty((0, 2), dtype=np.int32))
 
 
 # #568 run-scoped interlock. `_via_rung_unsafe` lives on pcb_data, but the
@@ -449,7 +453,9 @@ def precompute_net_obstacles(pcb_data: PCBData, net_id: int, config: GridRouteCo
                                    + config.stack_clearance(obs_clearance)) * coord.inv_step)
         _collect_via_obstacles(via, coord, num_layers, via_track_list,
                                 via_via_radius, diagonal_margin,
-                                blocked_cells_set, blocked_vias_set)
+                                blocked_cells_set, blocked_vias_set,
+                                layer_names=config.layers,
+                                all_copper_layers=getattr(pcb_data.board_info, 'copper_layers', None))
         # #441: net-INDEPENDENT drill hole-to-hole keepout, stamped into the via
         # map IN ADDITION to the copper via-via disc above (which is copper-only:
         # vs/2 + via_size/2 + clearance). A future ROUTE via must also clear this
@@ -496,6 +502,19 @@ def precompute_net_obstacles(pcb_data: PCBData, net_id: int, config: GridRouteCo
         blocked_cells=blocked_cells_arr,
         blocked_vias=blocked_vias_arr
     )
+    # Opt-in 1+N+1 HDI dynamic span-specific via blocks
+    if not _small_pass and getattr(config, 'hdi_1n1', False):
+        copper = list(getattr(pcb_data.board_info, 'copper_layers', None) or config.layers)
+        if len(copper) >= 4:
+            from obstacle_map import collect_hdi_via_blocks_for_items
+            _net_vias = [v for v in pcb_data.vias if v.net_id == net_id]
+            _net_segs = [s for s in pcb_data.segments if s.net_id == net_id]
+            _mt, _mb, _bu = collect_hdi_via_blocks_for_items(
+                pads, _net_vias, _net_segs, config, coord, copper,
+                obs_clearance=obs_clearance, extra_clearance=extra_clearance)
+            data.hdi_micro_top = _mt
+            data.hdi_micro_bot = _mb
+            data.hdi_buried = _bu
     # #568 dual stamping: a second pass with the via size/drill swapped for the
     # small fab rung; only its blocked_vias survive (blocked_cells are
     # via-size-independent and discarded). Two-pass is the correct-first cut --
@@ -540,7 +559,9 @@ def _collect_via_obstacles(via, coord: GridCoord, num_layers: int,
                             via_track_expansion_grid, via_via_expansion_grid: int,
                             diagonal_margin: float,
                             blocked_cells: List["np.ndarray"],
-                            blocked_vias: List["np.ndarray"]):
+                            blocked_vias: List["np.ndarray"],
+                            layer_names: Optional[List[str]] = None,
+                            all_copper_layers: Optional[List[str]] = None):
     """Collect via obstacle cells into sets (no obstacle map modification).
 
     Args:
@@ -565,9 +586,16 @@ def _collect_via_obstacles(via, coord: GridCoord, num_layers: int,
         rows[:, 2] = layer_idx
         blocked_cells.append(rows)
 
+    span_layers = None
+    if layer_names and getattr(via, 'via_type', 'through') != 'through':
+        from kicad_parser import via_layer_span
+        span_layers = via_layer_span(via, all_copper_layers or layer_names)
+
     # Support per-layer expansion for impedance-controlled routing
     if isinstance(via_track_expansion_grid, list):
         for layer_idx in range(num_layers):
+            if span_layers is not None and layer_names[layer_idx] not in span_layers:
+                continue
             layer_expansion = via_track_expansion_grid[layer_idx]
             radius = layer_expansion + diagonal_margin + off_cells
             add_layer_cells(circle_offsets(int(math.ceil(radius)), radius ** 2), layer_idx)
@@ -575,6 +603,8 @@ def _collect_via_obstacles(via, coord: GridCoord, num_layers: int,
         radius = via_track_expansion_grid + diagonal_margin + off_cells
         offs = circle_offsets(int(math.ceil(radius)), radius ** 2)
         for layer_idx in range(num_layers):
+            if span_layers is not None and layer_names[layer_idx] not in span_layers:
+                continue
             add_layer_cells(offs, layer_idx)
 
     via_radius = via_via_expansion_grid + off_cells
@@ -745,6 +775,15 @@ def add_net_obstacles_from_cache(obstacles: GridObstacleMap, cache_data: NetObst
     _small = getattr(cache_data, 'blocked_vias_small', None)
     if _small is not None and len(_small) > 0:
         obstacles.add_blocked_vias_small_batch(_small)
+    _mt = getattr(cache_data, 'hdi_micro_top', None)
+    if _mt is not None and len(_mt) > 0:
+        obstacles.add_blocked_vias_micro_top_batch(_mt)
+    _mb = getattr(cache_data, 'hdi_micro_bot', None)
+    if _mb is not None and len(_mb) > 0:
+        obstacles.add_blocked_vias_micro_bot_batch(_mb)
+    _bu = getattr(cache_data, 'hdi_buried', None)
+    if _bu is not None and len(_bu) > 0:
+        obstacles.add_blocked_vias_buried_batch(_bu)
 
 
 def remove_net_obstacles_from_cache(obstacles: GridObstacleMap, cache_data: NetObstacleData):
@@ -766,6 +805,15 @@ def remove_net_obstacles_from_cache(obstacles: GridObstacleMap, cache_data: NetO
     _small = getattr(cache_data, 'blocked_vias_small', None)
     if _small is not None and len(_small) > 0:
         obstacles.remove_blocked_vias_small_batch(_small)
+    _mt = getattr(cache_data, 'hdi_micro_top', None)
+    if _mt is not None and len(_mt) > 0:
+        obstacles.remove_blocked_vias_micro_top_batch(_mt)
+    _mb = getattr(cache_data, 'hdi_micro_bot', None)
+    if _mb is not None and len(_mb) > 0:
+        obstacles.remove_blocked_vias_micro_bot_batch(_mb)
+    _bu = getattr(cache_data, 'hdi_buried', None)
+    if _bu is not None and len(_bu) > 0:
+        obstacles.remove_blocked_vias_buried_batch(_bu)
 
 
 def build_working_obstacle_map(base_obstacles: GridObstacleMap,

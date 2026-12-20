@@ -252,6 +252,75 @@ class Via:
     # matters most for via-in-pad, where IPC-4761 Type VII filled+capped+plated
     # is what keeps solder out of the barrel.
     tenting_attrs: Dict[str, str] = field(default_factory=dict)
+    # Via span type: "through" (default), "blind" (incl. buried inner-layer core
+    # vias in KiCad S-expr), or "micro" (laser microvia between adjacent layers).
+    via_type: str = "through"
+
+
+def sort_copper_layers(layers) -> List[str]:
+    """Sort KiCad copper layer names into physical stackup order: F.Cu, In1.Cu..InN.Cu, B.Cu."""
+    def _key(name: str):
+        if name == 'F.Cu':
+            return (0, 0)
+        if name == 'B.Cu':
+            return (2, 0)
+        if name.startswith('In') and name.endswith('.Cu'):
+            try:
+                return (1, int(name[2:-3]))
+            except ValueError:
+                return (1, 999)
+        return (3, 0)
+    return sorted(set(l for l in layers if l and l.endswith('.Cu')), key=_key)
+
+
+def via_layer_span(via: Via, copper_layers: List[str]) -> Set[str]:
+    """Return the set of copper layer names physically traversed by `via`.
+
+    Through-vias (and vias without explicit non-full-stack layer pairs) span
+    every layer in `copper_layers`. Blind/buried/micro vias span the inclusive
+    slice of `copper_layers` between `via.layers[0]` and `via.layers[1]`.
+    """
+    if not copper_layers:
+        return set(via.layers or ())
+    ordered = sort_copper_layers(copper_layers) or list(copper_layers)
+    vlayers = via.layers or []
+    vtype = getattr(via, 'via_type', 'through') or 'through'
+    if vtype == 'through' or len(vlayers) < 2:
+        return set(ordered)
+    a, b = vlayers[0], vlayers[1]
+    if (a == ordered[0] and b == ordered[-1]) or (a == ordered[-1] and b == ordered[0]):
+        return set(ordered)
+    if a in ordered and b in ordered:
+        i0, i1 = ordered.index(a), ordered.index(b)
+        if i0 > i1:
+            i0, i1 = i1, i0
+        return set(ordered[i0:i1 + 1])
+    return set(vlayers)
+
+
+def via_spans_share_dielectric(via1: Via, via2: Via, copper_layers: List[str]) -> bool:
+    """Return True if two vias pass through at least one common dielectric layer.
+
+    Two staggered vias that only touch a shared landing copper plane (e.g. a
+    1+N+1 top microvia `F.Cu–In1.Cu` and a buried core via `In1.Cu–In8.Cu`)
+    share NO dielectric interval — they are drilled in separate lamination
+    steps and use microvia-to-buried stagger rules rather than same-pass
+    mechanical hole-to-hole spacing.
+    """
+    if not copper_layers or len(copper_layers) < 2:
+        return True
+    def _interval(v: Via):
+        vtype = getattr(v, 'via_type', 'through') or 'through'
+        vl = v.layers or []
+        if vtype == 'through' or len(vl) < 2:
+            return (0, len(copper_layers) - 1)
+        if vl[0] in copper_layers and vl[1] in copper_layers:
+            i0, i1 = copper_layers.index(vl[0]), copper_layers.index(vl[1])
+            return (min(i0, i1), max(i0, i1))
+        return (0, len(copper_layers) - 1)
+    a0, a1 = _interval(via1)
+    b0, b1 = _interval(via2)
+    return max(a0, b0) < min(a1, b1)
 
 
 @dataclass
@@ -2648,20 +2717,22 @@ def extract_vias(content: str, name_to_id: Dict[str, int] = None) -> List[Via]:
     # router then planned tracks through. uuid-less vias parse with uuid=""
     # (they simply can't carry the uuid-keyed extras: v10 free-flag, tenting
     # attrs, teardrop insertion -- all benign degradations).
-    via_pattern = r'\(via\s+(?:blind\s+|micro\s+)?\(at\s+([\d.-]+)\s+([\d.-]+)\)\s+\(size\s+([\d.-]+)\)\s+\(drill\s+([\d.-]+)\)\s+\(layers\s+"([^"]+)"\s+"([^"]+)"\)\s+(?:\(locked\s+yes\)\s+)?(?:\(free\s+(yes|no)\)\s+)?(?:\(locked\s+yes\)\s+)?\(net\s+(\d+)\)(?:\s+\(uuid\s+"([^"]+)"\))?'
+    via_pattern = r'\(via\s+(?:(blind|buried|micro)\s+)?\(at\s+([\d.-]+)\s+([\d.-]+)\)\s+\(size\s+([\d.-]+)\)\s+\(drill\s+([\d.-]+)\)\s+\(layers\s+"([^"]+)"\s+"([^"]+)"\)\s+(?:\(locked\s+yes\)\s+)?(?:\(free\s+(yes|no)\)\s+)?(?:\(locked\s+yes\)\s+)?\(net\s+(\d+)\)(?:\s+\(uuid\s+"([^"]+)"\))?'
 
     for m in re.finditer(via_pattern, content, re.DOTALL):
-        free_value = m.group(7)  # "yes", "no", or None
+        vtype = "blind" if m.group(1) == "buried" else (m.group(1) or "through")
+        free_value = m.group(8)  # "yes", "no", or None
         via = Via(
-            x=float(m.group(1)),
-            y=float(m.group(2)),
-            size=float(m.group(3)),
-            drill=float(m.group(4)),
-            layers=[m.group(5), m.group(6)],
-            net_id=int(m.group(8)),
-            uuid=m.group(9) or "",
+            x=float(m.group(2)),
+            y=float(m.group(3)),
+            size=float(m.group(4)),
+            drill=float(m.group(5)),
+            layers=[m.group(6), m.group(7)],
+            net_id=int(m.group(9)),
+            uuid=m.group(10) or "",
             free=(free_value == "yes"),
-            locked='(locked yes)' in m.group(0)
+            locked='(locked yes)' in m.group(0),
+            via_type=vtype,
         )
         vias.append(via)
 
@@ -2672,23 +2743,25 @@ def extract_vias(content: str, name_to_id: Dict[str, int] = None) -> List[Via]:
         # exactly one pattern. An either/or fallback silently dropped every
         # name-style via when any numeric one existed (issue #79).
         # Use flexible matching between layers and net to handle new v10 fields
-        # (tenting, covering, plugging, capping, filling) that appear after layers.
+        # (tenting, covering, pluging, capping, filling) that appear after layers.
         # uuid OPTIONAL here too (PR #534) -- the numeric fix alone left this
         # dialect still dropping uuid-less vias (the #344/#369 "forgot the
         # KiCad-10 twin" class).
-        via_pattern_v10 = r'\(via\s+(?:blind\s+|micro\s+)?\(at\s+([\d.-]+)\s+([\d.-]+)\)\s+\(size\s+([\d.-]+)\)\s+\(drill\s+([\d.-]+)\)\s+\(layers\s+"([^"]+)"\s+"([^"]+)"\).*?\(net\s+"([^"]*)"\)(?:\s+\(uuid\s+"([^"]+)"\))?'
+        via_pattern_v10 = r'\(via\s+(?:(blind|buried|micro)\s+)?\(at\s+([\d.-]+)\s+([\d.-]+)\)\s+\(size\s+([\d.-]+)\)\s+\(drill\s+([\d.-]+)\)\s+\(layers\s+"([^"]+)"\s+"([^"]+)"\).*?\(net\s+"([^"]*)"\)(?:\s+\(uuid\s+"([^"]+)"\))?'
         for m in re.finditer(via_pattern_v10, content, re.DOTALL):
-            net_name = m.group(7)
+            vtype = "blind" if m.group(1) == "buried" else (m.group(1) or "through")
+            net_name = m.group(8)
             via = Via(
-                x=float(m.group(1)),
-                y=float(m.group(2)),
-                size=float(m.group(3)),
-                drill=float(m.group(4)),
-                layers=[m.group(5), m.group(6)],
+                x=float(m.group(2)),
+                y=float(m.group(3)),
+                size=float(m.group(4)),
+                drill=float(m.group(5)),
+                layers=[m.group(6), m.group(7)],
                 net_id=name_to_id.get(net_name, 0),
-                uuid=m.group(8) or "",
+                uuid=m.group(9) or "",
                 free=False,  # Parse free from content if present
-                locked='(locked yes)' in m.group(0)
+                locked='(locked yes)' in m.group(0),
+                via_type=vtype,
             )
             vias.append(via)
         # Check for free flag in matched vias. The free_pattern below has two
@@ -4240,6 +4313,17 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
                 _vw = track.GetFrontWidth()
             except Exception:
                 _vw = track.GetWidth()
+            _vt = "through"
+            try:
+                _kvt = track.GetViaType()
+                if _kvt == pcbnew.VIATYPE_MICROVIA:
+                    _vt = "micro"
+                elif _kvt in (getattr(pcbnew, "VIATYPE_BLIND", -1),
+                              getattr(pcbnew, "VIATYPE_BURIED", -1),
+                              getattr(pcbnew, "VIATYPE_BLIND_BURIED", -1)):
+                    _vt = "blind"
+            except Exception:
+                pass
             v = Via(
                 x=to_mm(track.GetPosition().x),
                 y=to_mm(track.GetPosition().y),
@@ -4252,6 +4336,7 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
                 # "unspecified" and lose it exactly where the CLI keeps it.
                 tenting_attrs=_pcbnew_via_protection_attrs(track),
                 locked=bool(track.IsLocked()),
+                via_type=_vt,
             )
             vias.append(v)
 

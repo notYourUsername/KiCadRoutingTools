@@ -10,7 +10,7 @@ import fnmatch
 import numpy as np
 from collections import defaultdict
 from typing import List, Tuple, Set, Optional, Dict, Any
-from kicad_parser import parse_kicad_pcb, Segment, Via, Pad
+from kicad_parser import parse_kicad_pcb, Segment, Via, Pad, via_layer_span, via_spans_share_dielectric
 from geometry_utils import (
     point_to_segment_distance,
     closest_point_on_segment,
@@ -337,16 +337,20 @@ def check_segment_overlap(seg1: Segment, seg2: Segment, clearance: float, cleara
     return False, 0.0, None, None
 
 
-def check_via_segment_overlap(via: Via, seg: Segment, clearance: float, clearance_margin: float = 0.05) -> Tuple[bool, float]:
+def check_via_segment_overlap(via: Via, seg: Segment, clearance: float,
+                              clearance_margin: float = 0.05,
+                              copper_layers: Optional[List[str]] = None) -> Tuple[bool, float]:
     """Check if a via overlaps with a segment on any common layer.
 
     Args:
         clearance_margin: Fraction of clearance to use as tolerance (default 0.05 = 5%).
+        copper_layers: Ordered board copper layers for blind/buried/micro via spans.
     """
-    # Standard through-hole vias go through ALL copper layers, not just the ones listed
-    # Only skip non-copper layers
     if not seg.layer.endswith('.Cu'):
         return False, 0.0
+    if copper_layers and getattr(via, 'via_type', 'through') != 'through':
+        if seg.layer not in via_layer_span(via, copper_layers):
+            return False, 0.0
 
     required_dist = via.size / 2 + seg.width / 2 + clearance
     actual_dist = point_to_segment_distance(via.x, via.y,
@@ -360,13 +364,18 @@ def check_via_segment_overlap(via: Via, seg: Segment, clearance: float, clearanc
     return False, 0.0
 
 
-def check_via_via_overlap(via1: Via, via2: Via, clearance: float, clearance_margin: float = 0.05) -> Tuple[bool, float]:
-    """Check if two vias overlap.
+def check_via_via_overlap(via1: Via, via2: Via, clearance: float,
+                          clearance_margin: float = 0.05,
+                          copper_layers: Optional[List[str]] = None) -> Tuple[bool, float]:
+    """Check if two vias overlap on any common copper layer.
 
     Args:
         clearance_margin: Fraction of clearance to use as tolerance (default 0.05 = 5%).
+        copper_layers: Ordered board copper layers for blind/buried/micro via spans.
     """
-    # All vias are through-hole, so they always potentially conflict
+    if copper_layers and (getattr(via1, 'via_type', 'through') != 'through' or getattr(via2, 'via_type', 'through') != 'through'):
+        if not (via_layer_span(via1, copper_layers) & via_layer_span(via2, copper_layers)):
+            return False, 0.0
     required_dist = via1.size / 2 + via2.size / 2 + clearance
     actual_dist = math.sqrt((via1.x - via2.x)**2 + (via1.y - via2.y)**2)
     overlap = required_dist - actual_dist
@@ -1108,8 +1117,12 @@ def check_pad_via_overlap(pad: Pad, via: Via, clearance: float,
     # Expand pad layers (handles *.Cu wildcards)
     expanded_layers = _expand_cu(pad.layers, routing_layers)
 
-    # Vias are through-hole, so they conflict with pads on any copper layer
-    if not any(layer.endswith('.Cu') for layer in expanded_layers):
+    # Check layer intersection against the via's actual copper span (blind/buried/micro).
+    if getattr(via, 'via_type', 'through') != 'through':
+        span = via_layer_span(via, routing_layers)
+        if not any(layer in span for layer in expanded_layers):
+            return False, 0.0
+    elif not any(layer.endswith('.Cu') for layer in expanded_layers):
         return False, 0.0
 
     # Distance from via center to pad edge. Handles custom comb/finger polygons
@@ -1129,17 +1142,24 @@ def check_pad_via_overlap(pad: Pad, via: Via, clearance: float,
 
 
 def check_via_drill_overlap(via1: Via, via2: Via, hole_to_hole_clearance: float,
-                            clearance_margin: float = 0.05) -> Tuple[bool, float]:
+                            clearance_margin: float = 0.05,
+                            copper_layers: Optional[List[str]] = None) -> Tuple[bool, float]:
     """Check if two via drill holes violate hole-to-hole clearance.
 
     Args:
         via1, via2: Via objects with drill attribute
         hole_to_hole_clearance: Minimum clearance between drill hole edges in mm
         clearance_margin: Fraction of clearance to use as tolerance (default 0.05 = 5%).
+        copper_layers: Ordered board copper layers for blind/buried/micro via spans.
 
     Returns:
         (has_violation, overlap_mm)
     """
+    if copper_layers and (getattr(via1, 'via_type', 'through') != 'through' or getattr(via2, 'via_type', 'through') != 'through'):
+        if not (via_layer_span(via1, copper_layers) & via_layer_span(via2, copper_layers)):
+            return False, 0.0
+        if not via_spans_share_dielectric(via1, via2, copper_layers):
+            return False, 0.0
     # Required distance between drill hole centers
     required_dist = via1.drill / 2 + via2.drill / 2 + hole_to_hole_clearance
     actual_dist = math.sqrt((via1.x - via2.x)**2 + (via1.y - via2.y)**2)
@@ -2114,7 +2134,8 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                     continue
 
                 _eff = _pair_cl(via_net, seg_net, layer=seg.layer)
-                has_violation, overlap = check_via_segment_overlap(via, seg, _eff, clearance_margin)
+                has_violation, overlap = check_via_segment_overlap(
+                    via, seg, _eff, clearance_margin, copper_layers=routing_layers)
                 if has_violation and _graphic_pair_is_same_net(seg, None, seg_net, via_net):
                     has_violation = False
                 if has_violation:
@@ -2154,7 +2175,8 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
             via_via_checked.add(pair_key)
 
             _eff = _stack_cl(_pair_cl(net1, net2) if net1 != net2 else clearance)
-            has_violation, overlap = check_via_via_overlap(via1, via2, _eff, clearance_margin)
+            has_violation, overlap = check_via_via_overlap(
+                via1, via2, _eff, clearance_margin, copper_layers=routing_layers)
             if has_violation:
                 net1_name = pcb_data.nets.get(net1, None)
                 net2_name = pcb_data.nets.get(net2, None)
@@ -2368,6 +2390,11 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                 for k in np.nonzero(viol)[0].tolist():
                     via1 = all_vias[i]
                     via2 = all_vias[i + 1 + k]
+                    if (getattr(via1, 'via_type', 'through') != 'through' or getattr(via2, 'via_type', 'through') != 'through'):
+                        if not (via_layer_span(via1, routing_layers) & via_layer_span(via2, routing_layers)):
+                            continue
+                        if not via_spans_share_dielectric(via1, via2, routing_layers):
+                            continue
                     net1_name = pcb_data.nets.get(via1.net_id, None)
                     net2_name = pcb_data.nets.get(via2.net_id, None)
                     net1_str = net1_name.name if net1_name else f"net_{via1.net_id}"
@@ -2963,8 +2990,14 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
         for via in pcb_data.vias:
             if matching_net_ids is not None and via.net_id not in matching_net_ids:
                 continue
+            if getattr(via, 'via_type', 'through') == 'micro':
+                _min_vd = min(eff_min_via_dia, 0.25)
+                _min_dr = min(eff_min_via_drill, 0.10)
+            else:
+                _min_vd = eff_min_via_dia
+                _min_dr = eff_min_via_drill
             dia_bad, drill_bad, dia_short, drill_short = check_via_size(
-                via, eff_min_via_dia, eff_min_via_drill, size_margin)
+                via, _min_vd, _min_dr, size_margin)
             if dia_bad or drill_bad:
                 net_name = pcb_data.nets.get(via.net_id, None)
                 net_str = net_name.name if net_name else f"net_{via.net_id}"
@@ -2973,7 +3006,7 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                         'type': 'via-size',
                         'net1': net_str,
                         'size': via.size,
-                        'min_size': eff_min_via_dia,
+                        'min_size': _min_vd,
                         'shortfall_mm': dia_short,
                         'via_loc': (via.x, via.y),
                     })
@@ -2982,7 +3015,7 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                         'type': 'via-drill-size',
                         'net1': net_str,
                         'drill': via.drill,
-                        'min_drill': eff_min_via_drill,
+                        'min_drill': _min_dr,
                         'shortfall_mm': drill_short,
                         'via_loc': (via.x, via.y),
                     })

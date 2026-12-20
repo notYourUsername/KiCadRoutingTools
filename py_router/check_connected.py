@@ -10,7 +10,7 @@ import math
 import fnmatch
 from typing import List, Dict, Set, Tuple, Optional
 from collections import defaultdict
-from kicad_parser import parse_kicad_pcb, Segment, Via, Pad, PCBData, Zone
+from kicad_parser import parse_kicad_pcb, Segment, Via, Pad, PCBData, Zone, via_layer_span
 from net_queries import expand_pad_layers
 
 
@@ -672,7 +672,8 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
             if 'F.Cu' in via.layers and 'B.Cu' in via.layers:
                 via_layers = all_copper_layers
             else:
-                via_layers = via.layers
+                span = via_layer_span(via, all_copper_layers)
+                via_layers = [l for l in all_copper_layers if l in span] or list(via.layers)
         else:
             via_layers = all_copper_layers
 

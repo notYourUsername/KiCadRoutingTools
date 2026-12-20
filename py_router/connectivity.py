@@ -13,7 +13,15 @@ from typing import List, Optional, Tuple, Dict, Set
 
 import numpy as np
 
-from kicad_parser import PCBData, Segment, Via, Pad, Zone
+from kicad_parser import PCBData, Segment, Via, Pad, Zone, via_layer_span, sort_copper_layers
+
+
+def _via_routable_layers(via, config, pcb_data=None):
+    """Return config.layers entries physically reached by `via`."""
+    board_info = getattr(pcb_data, 'board_info', None) if pcb_data is not None else None
+    copper = sort_copper_layers(getattr(board_info, 'copper_layers', None) or config.layers)
+    span = via_layer_span(via, copper)
+    return [l for l in config.layers if l in span]
 from routing_config import GridRouteConfig, GridCoord
 from routing_utils import pos_key, segment_length, POSITION_DECIMALS, build_layer_map
 from geometry_utils import UnionFind
@@ -264,11 +272,23 @@ def find_connected_groups(segments: List[Segment], tolerance: float = COINCIDENC
     n = len(segments)
     uf = UnionFind()
 
-    # Build via position set for quick lookup
-    via_positions = set()
+    # Build via position -> layer-spans map so partial-span HDI vias only
+    # join segments on layers physically reached by the via.
+    via_spans_by_pos: Dict[Tuple[float, float], List[Set[str]]] = {}
     if vias:
+        cu_set = set()
+        for seg in segments:
+            if seg.layer and seg.layer.endswith('.Cu'):
+                cu_set.add(seg.layer)
         for via in vias:
-            via_positions.add((round(via.x, 3), round(via.y, 3)))
+            for vl in (getattr(via, 'layers', None) or ()):
+                if vl and vl.endswith('.Cu') and not vl.startswith('*'):
+                    cu_set.add(vl)
+        ordered_cu = sort_copper_layers(cu_set)
+        for via in vias:
+            key = (round(via.x, 3), round(via.y, 3))
+            span = via_layer_span(via, ordered_cu) if ordered_cu else set(via.layers or ())
+            via_spans_by_pos.setdefault(key, []).append(span)
 
     # Endpoint coincidence via the ONE shared primitive (#320). Cluster
     # layer-agnostically, then apply the layer rule inside each spatial
@@ -298,8 +318,9 @@ def find_connected_groups(segments: List[Segment], tolerance: float = COINCIDENC
                     continue  # same cluster by transitivity, not direct contact
                 if layer_aware and la != lb:
                     pos_key = (round(xa, 3), round(ya, 3))
-                    if pos_key not in via_positions:
-                        continue  # Not connected without via
+                    spans = via_spans_by_pos.get(pos_key)
+                    if not spans or not any(la in sp and lb in sp for sp in spans):
+                        continue  # Not connected without a via spanning both layers
                 uf.union(i, j)
 
     # Group segments by their root
@@ -956,7 +977,7 @@ def get_net_endpoints_anchor_split(pcb_data: PCBData, net_id: int,
         if via.net_id != net_id:
             continue
         gx, gy = coord.to_grid(via.x, via.y)
-        for layer in config.layers:
+        for layer in _via_routable_layers(via, config, pcb_data):
             layer_idx = layer_map.get(layer)
             if layer_idx is not None:
                 _add(via.x, via.y, layer_idx, gx, gy)
@@ -1201,11 +1222,17 @@ def _get_net_endpoints_ordered(pcb_data: PCBData, net_id: int, config: GridRoute
                 def _group_via_terminals(g):
                     pts = set()
                     for _sg in g:
-                        pts.add((_sg.start_x, _sg.start_y))
-                        pts.add((_sg.end_x, _sg.end_y))
-                    vlist = [v for v in net_vias
-                             if any(abs(v.x - px) < 0.05 and abs(v.y - py) < 0.05
-                                    for px, py in pts)]
+                        pts.add((_sg.start_x, _sg.start_y, _sg.layer))
+                        pts.add((_sg.end_x, _sg.end_y, _sg.layer))
+                    _board_info = getattr(pcb_data, 'board_info', None)
+                    _copper = sort_copper_layers(
+                        getattr(_board_info, 'copper_layers', None) or config.layers)
+                    vlist = []
+                    for v in net_vias:
+                        _vspan = via_layer_span(v, _copper)
+                        if any(_pl in _vspan and abs(v.x - px) < 0.05 and abs(v.y - py) < 0.05
+                               for px, py, _pl in pts):
+                            vlist.append(v)
                     vlist.sort(key=lambda v: (round(v.x, POSITION_DECIMALS),
                                               round(v.y, POSITION_DECIMALS)))
                     return vlist
@@ -1213,7 +1240,7 @@ def _get_net_endpoints_ordered(pcb_data: PCBData, net_id: int, config: GridRoute
                                       (_group_via_terminals(target_segs), targets)):
                     for _via in _vlist:
                         gx, gy = coord.to_grid(_via.x, _via.y)
-                        for _vlayer in config.layers:
+                        for _vlayer in _via_routable_layers(_via, config, pcb_data):
                             layer_idx = layer_map.get(_vlayer)
                             if layer_idx is not None:
                                 _side.append((gx, gy, layer_idx, _via.x, _via.y))
@@ -1303,8 +1330,8 @@ def _get_net_endpoints_ordered(pcb_data: PCBData, net_id: int, config: GridRoute
                     # the tip is on an unmapped layer) or it lands on the target pad.
                     if (use_stub_free_ends and sources and not near_unconnected):
                         continue
-                    # Add via as endpoint on ALL routing layers (vias are through-hole)
-                    for layer in config.layers:
+                    # Add via as endpoint on layers physically reached by this via
+                    for layer in _via_routable_layers(via, config, pcb_data):
                         layer_idx = layer_map.get(layer)
                         if layer_idx is not None:
                             if near_unconnected:
@@ -1333,7 +1360,7 @@ def _get_net_endpoints_ordered(pcb_data: PCBData, net_id: int, config: GridRoute
                            key=lambda v: (v.x, v.y))
             for v in svias:
                 vgx, vgy = coord.to_grid(v.x, v.y)
-                for _layer in config.layers:
+                for _layer in _via_routable_layers(v, config, pcb_data):
                     layer_idx = layer_map.get(_layer)
                     if layer_idx is not None:
                         side.append((vgx, vgy, layer_idx, v.x, v.y))

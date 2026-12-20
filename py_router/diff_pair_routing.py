@@ -892,7 +892,8 @@ def _pair_via_offset(config, spacing_mm):
                track_via_clearance - spacing_mm)
 
 
-def _create_gnd_vias(simplified_path, coord, config, layer_names, spacing_mm, gnd_net_id, gnd_via_dirs):
+def _create_gnd_vias(simplified_path, coord, config, layer_names, spacing_mm, gnd_net_id, gnd_via_dirs,
+                     all_copper_layers=None):
     """Create GND vias at layer changes in the centerline path.
 
     Args:
@@ -978,22 +979,41 @@ def _create_gnd_vias(simplified_path, coord, config, layer_names, spacing_mm, gn
             gnd_n_x = cx - perp_x * gnd_via_perp_mm + dx * via_via_dist_mm * gnd_dir
             gnd_n_y = cy - perp_y * gnd_via_perp_mm + dy * via_via_dist_mm * gnd_dir
 
-            # Create GND vias (free=True prevents KiCad auto-assigning net)
+            # Create GND vias (free=True prevents KiCad auto-assigning net).
+            # In 1+N+1 HDI mode, inner-to-inner transitions emit buried core
+            # GND vias (In1.Cu..In8.Cu) so they connect both GND reference
+            # planes without disrupting F.Cu/B.Cu components.
+            _v_layers = ["F.Cu", "B.Cu"]
+            _v_type = "through"
+            if getattr(config, 'hdi_1n1', False):
+                from kicad_parser import sort_copper_layers
+                _copper = sort_copper_layers(
+                    all_copper_layers
+                    or getattr(config, 'board_copper_layers', None)
+                    or layer_names
+                )
+                if len(_copper) >= 4:
+                    _inner = set(_copper[1:-1])
+                    if layer_names[layer1] in _inner and layer_names[layer2] in _inner:
+                        _v_layers = [_copper[1], _copper[-2]]
+                        _v_type = "blind"
             gnd_vias.append(Via(
                 x=gnd_p_x, y=gnd_p_y,
                 size=config.via_size,
                 drill=config.via_drill,
-                layers=["F.Cu", "B.Cu"],  # Always through-hole
+                layers=list(_v_layers),
                 net_id=gnd_net_id,
-                free=True
+                free=True,
+                via_type=_v_type,
             ))
             gnd_vias.append(Via(
                 x=gnd_n_x, y=gnd_n_y,
                 size=config.via_size,
                 drill=config.via_drill,
-                layers=["F.Cu", "B.Cu"],  # Always through-hole
+                layers=list(_v_layers),
                 net_id=gnd_net_id,
-                free=True
+                free=True,
+                via_type=_v_type,
             ))
 
     return gnd_vias
@@ -1064,8 +1084,8 @@ def _drop_colliding_gnd_vias(gnd_vias, own_segs, pcb_data, config, gnd_net_id):
             if d < clear_at + seg.width / 2.0 - 1e-9:
                 if worst is None or d < worst[1]:
                     worst = (seg, d, clear_at + seg.width / 2.0)
-        if hit:
-            dropped.append((via,) + hit)
+        if hit or (getattr(config, 'hdi_1n1', False) and worst):
+            dropped.append((via,) + (hit if hit else worst))
         else:
             kept.append(via)
             if worst:
@@ -1292,14 +1312,30 @@ def _float_path_to_geometry(float_path, net_id, original_start, original_end, si
         x2, y2, layer2 = float_path[i + 1]
 
         if layer1 != layer2:
-            # Layer change - add via
-            vias.append(Via(
-                x=x1, y=y1,
-                size=config.via_size,
-                drill=config.via_drill,
-                layers=["F.Cu", "B.Cu"],  # Always through-hole
-                net_id=net_id
-            ))
+            # Layer change - add via (span-aware in 1+N+1 HDI mode)
+            if getattr(config, 'hdi_1n1', False):
+                from single_ended_routing import _make_transition_via
+                _via_pcb = pcb_data
+                if _via_pcb is None and getattr(config, 'board_copper_layers', None):
+                    from types import SimpleNamespace
+                    _via_pcb = SimpleNamespace(
+                        board_info=SimpleNamespace(
+                            copper_layers=list(config.board_copper_layers)
+                        )
+                    )
+                vias.append(_make_transition_via(
+                    x1, y1, layer_names[layer1], layer_names[layer2],
+                    net_id, config, pcb_data=_via_pcb,
+                    vsz=config.via_size, vdr=config.via_drill
+                ))
+            else:
+                vias.append(Via(
+                    x=x1, y=y1,
+                    size=config.via_size,
+                    drill=config.via_drill,
+                    layers=["F.Cu", "B.Cu"],  # Always through-hole
+                    net_id=net_id
+                ))
         elif abs(x1 - x2) > 0.001 or abs(y1 - y2) > 0.001:
             # Always use actual layer for segment
             layer_name = layer_names[layer1]
@@ -4511,7 +4547,8 @@ def route_diff_pair_with_obstacles(pcb_data: PCBData, diff_pair: DiffPairNet,
 
     # Create GND vias at layer changes if enabled
     gnd_vias = _create_gnd_vias(
-        simplified_path, coord, config, layer_names, spacing_mm, gnd_net_id, gnd_via_dirs
+        simplified_path, coord, config, layer_names, spacing_mm, gnd_net_id, gnd_via_dirs,
+        all_copper_layers=getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None),
     )
     # ...and then check them, which nothing did until now. The pair's own legs
     # are assembled in this same commit, so pcb_data cannot see them -- the same

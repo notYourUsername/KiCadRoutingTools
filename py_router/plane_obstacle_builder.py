@@ -12,7 +12,7 @@ from typing import List, Dict, Tuple, Optional
 
 import numpy as np
 
-from kicad_parser import PCBData, Pad, Segment
+from kicad_parser import PCBData, Pad, Segment, sort_copper_layers, via_layer_span
 from routing_config import GridRouteConfig, GridCoord
 from routing_utils import iter_pad_blocked_cells, pad_blocked_cells_array, segment_blocked_cells_array
 from obstacle_map import (point_in_polygon, point_to_polygon_edge_distance,
@@ -164,10 +164,9 @@ def _net_conn_graph(net_id: int, pcb_data: PCBData, inv_tol: float) -> "_NetConn
         xs.append(s.start_x); ys.append(s.start_y); ks.append(k1[0])
         xs.append(s.end_x);   ys.append(s.end_y);   ks.append(k2[0])
 
+    _sorted_cu = sort_copper_layers(all_cu)
     def via_layers(v) -> List[str]:
-        if not v.layers or ('F.Cu' in v.layers and 'B.Cu' in v.layers):
-            return all_cu
-        return v.layers
+        return list(via_layer_span(v, _sorted_cu))
 
     via_at: Dict[Tuple, set] = {}
     vx, vy, vr, vkeys, vlayers = [], [], [], [], []

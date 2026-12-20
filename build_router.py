@@ -219,6 +219,8 @@ def try_download_prebuilt(script_dir, rust_dir, tag):
     download_url = asset['browser_download_url']
     print("Downloading %s (%s bytes) -> %s" % (asset_name, asset.get('size', '?'), dst))
     try:
+        if os.path.exists(dst):
+            os.remove(dst)
         download_to(download_url, dst)
     except ssl.SSLError as e:
         print("ERROR: %s" % e)
@@ -306,6 +308,8 @@ def build_from_source(script_dir, rust_dir):
         dst = os.path.join(rust_dir, 'grid_router.so')
 
     print("Copying %s -> %s" % (src, dst))
+    if os.path.exists(dst):
+        os.remove(dst)
     shutil.copy2(src, dst)
 
     _remove_stale_copies(script_dir)

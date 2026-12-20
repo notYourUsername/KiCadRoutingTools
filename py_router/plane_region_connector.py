@@ -15,7 +15,8 @@ import math
 import numpy as np
 
 from kicad_parser import (PCBData, Via, Segment, Pad, POSITION_DECIMALS,
-                          pad_drill_circles, pad_is_plated_through)
+                          pad_drill_circles, pad_is_plated_through,
+                          via_layer_span)
 from routing_config import GridRouteConfig, GridCoord
 from routing_utils import (point_in_pad_rect, pad_rect_halfspan, filter_cells_in_pad_rect,
                            segment_blocked_cells_array)
@@ -67,19 +68,23 @@ def _collect_anchor_points(
     anchor_grid_points: List[Tuple[int, int]] = []
     seen_anchors: Set[Tuple[float, float]] = set()
 
-    def via_connects_layer(via_layers: List[str], layer: str) -> bool:
+    def _expand_via_layers(via_obj: Via) -> Set[str]:
+        vlayers = via_obj.layers or []
+        if not vlayers or ('F.Cu' in vlayers and 'B.Cu' in vlayers):
+            return set(routing_layers)
+        copper = list(getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None) or routing_layers)
+        span = via_layer_span(via_obj, copper)
+        return (span & set(routing_layers)) if span else set(vlayers)
+
+    def via_connects_layer(via_obj: Via, layer: str) -> bool:
         """Check if a via connects to a given layer."""
-        if layer in via_layers:
-            return True
-        if 'F.Cu' in via_layers and 'B.Cu' in via_layers:
-            return layer in routing_layers
-        return False
+        return layer in _expand_via_layers(via_obj)
 
     # Add vias of our net that touch any zone layer
     for via in pcb_data.vias:
         if via.net_id != net_id:
             continue
-        touches_zone = any(via_connects_layer(via.layers, zl) for zl in zone_layers)
+        touches_zone = any(via_connects_layer(via, zl) for zl in zone_layers)
         if not touches_zone:
             continue
         if min_x <= via.x <= max_x and min_y <= via.y <= max_y:
@@ -120,17 +125,20 @@ def _collect_cross_layer_points(
     Returns:
         List of (x, y, connected_layers) tuples
     """
-    def get_via_connected_layers(via_layers: List[str]) -> Set[str]:
+    def get_via_connected_layers(via_obj: Via) -> Set[str]:
         """Get all layers a via connects to."""
-        if 'F.Cu' in via_layers and 'B.Cu' in via_layers:
+        vlayers = via_obj.layers or []
+        if not vlayers or ('F.Cu' in vlayers and 'B.Cu' in vlayers):
             return set(routing_layers)
-        return set(via_layers)
+        copper = list(getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None) or routing_layers)
+        span = via_layer_span(via_obj, copper)
+        return (span & set(routing_layers)) if span else set(vlayers)
 
     cross_layer_points: List[Tuple[float, float, Set[str]]] = []
 
     for via in pcb_data.vias:
         if via.net_id == net_id:
-            cross_layer_points.append((via.x, via.y, get_via_connected_layers(via.layers)))
+            cross_layer_points.append((via.x, via.y, get_via_connected_layers(via)))
 
     for pad in pcb_data.pads_by_net.get(net_id, []):
         if '*.Cu' in pad.layers:  # Through-hole pad
@@ -944,8 +952,13 @@ def find_disconnected_zone_regions(
     # Helper function for via layer connections (still needed for loop below)
     def get_via_connected_layers(via_layers: List[str]) -> Set[str]:
         """Get all layers a via connects to."""
-        if 'F.Cu' in via_layers and 'B.Cu' in via_layers:
+        if not via_layers or ('F.Cu' in via_layers and 'B.Cu' in via_layers):
             return set(routing_layers)
+        copper = list(getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None) or routing_layers)
+        if len(via_layers) == 2 and via_layers[0] in copper and via_layers[1] in copper:
+            i0, i1 = copper.index(via_layers[0]), copper.index(via_layers[1])
+            lo, hi = (i0, i1) if i0 <= i1 else (i1, i0)
+            return set(copper[lo:hi + 1]) & set(routing_layers)
         return set(via_layers)
 
     # Build map from grid position to cross-layer point index

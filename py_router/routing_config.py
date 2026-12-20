@@ -97,9 +97,17 @@ class GridRouteConfig:
     clearance: float = 0.1  # mm between tracks
     via_size: float = 0.3  # mm via outer diameter
     via_drill: float = 0.2  # mm via drill
+    # Opt-in 1+N+1 HDI blind/buried/microvia mode (default False = legacy through-via only)
+    hdi_1n1: bool = False
+    microvia_size: float = 0.25  # mm L1-L2 / L9-L10 laser microvia pad diameter
+    microvia_drill: float = 0.10  # mm laser microvia drill diameter
     grid_step: float = 0.1  # mm grid resolution
     via_cost: int = 75  # grid steps equivalent penalty for via (#586: 50 -> 75)
     layers: List[str] = field(default_factory=lambda: ['F.Cu', 'B.Cu'])
+    # Full physical copper layer stackup of the board (e.g. all 10 layers even
+    # when `layers` is a subset like ['In2.Cu', 'In3.Cu', 'In6.Cu', 'In7.Cu']).
+    # Used by 1+N+1 HDI via-span and obstacle-map helpers that don't receive pcb_data.
+    board_copper_layers: List[str] = field(default_factory=list)
     max_iterations: int = 200000
     max_probe_iterations: int = 5000  # Quick probe per direction to detect stuck routes
     heuristic_weight: float = 2.3  # (#586: 1.9 -> 2.3, corpus dose-response peak)
@@ -291,6 +299,11 @@ class GridRouteConfig:
     # Keepout zone - keep routed tracks out of a user-drawn polygon (issue #27)
     keepout_enabled: bool = False  # Block routed tracks from a drawn keepout polygon
     keepout_layer: str = "User.2"  # User layer the keepout polygon is drawn on
+    # Zone-aware power-pour protection: copper zones whose net_name matches any
+    # literal/glob pattern here are rasterized as track-only keepouts on their layer
+    # (vias still allowed) so signals don't slice through power pours.
+    protect_power_zones: List[str] = field(default_factory=list)
+    protect_power_zones_margin: float = 0.07  # mm margin outside protected zone polygons
     # Cross-class clearance (KiCad semantics, issue: PR392). Each entry maps a
     # net_id to that net's own net-class clearance (mm). KiCad's required spacing
     # between two nets of different classes is max(classA, classB); the obstacle

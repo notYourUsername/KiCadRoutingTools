@@ -678,7 +678,9 @@ impl GridSearch {
             };
 
         // Current node's via list for exclusion checking
-        let current_vias: Vec<(i32, i32)> = if self.opts.via_exclusion_radius > 0 {
+        let track_vias = self.opts.via_exclusion_radius > 0
+            || (obstacles.hdi_enabled && obstacles.hdi_stagger_sq > 0);
+        let current_vias: Vec<(i32, i32)> = if track_vias {
             self.path_vias.get(&current_key).cloned().unwrap_or_default()
         } else {
             Vec::new()
@@ -830,7 +832,7 @@ impl GridSearch {
                     }
                     self.store.relax(ngx, ngy, current.layer, new_g, current_idx, current_steps + 1);
                     // Propagate via list to neighbor (same vias since no layer change)
-                    if self.opts.via_exclusion_radius > 0 {
+                    if track_vias {
                         self.path_vias.insert(neighbor_key, current_vias.clone());
                     }
                     let h = router.heuristic_to_targets(&neighbor, &self.target_states, &self.target_hint);
@@ -884,10 +886,16 @@ impl GridSearch {
         };
 
         // Would this via be too close to existing vias in the path?
-        let via_too_close = if self.opts.via_exclusion_radius > 0 {
+        let via_too_close = if track_vias {
             current_vias.iter().any(|&(vx, vy)| {
-                let dist = (current.gx - vx).abs().max((current.gy - vy).abs());
-                dist <= self.opts.via_exclusion_radius * 2 // Need 2x radius for via-via clearance
+                let dx = (current.gx - vx) as i64;
+                let dy = (current.gy - vy) as i64;
+                let diff_too_close = self.opts.via_exclusion_radius > 0
+                    && dx.abs().max(dy.abs()) <= (self.opts.via_exclusion_radius * 2) as i64;
+                let hdi_too_close = obstacles.hdi_enabled
+                    && obstacles.hdi_stagger_sq > 0
+                    && (dx * dx + dy * dy) < obstacles.hdi_stagger_sq;
+                diff_too_close || hdi_too_close
             })
         } else {
             false
@@ -901,14 +909,19 @@ impl GridSearch {
         // skipped before is_free_via is ever read -- forcing a redundant via to be
         // dropped a couple cells away beside a perfectly good via-in-pad.
         let free_here = obstacles.is_free_via(current.gx, current.gy);
+        let through_ok = !obstacles.is_via_blocked_rung(current.gx, current.gy, self.opts.via_rung);
         if can_place_via && (!via_too_close || free_here)
-            && (!obstacles.is_via_blocked_rung(current.gx, current.gy, self.opts.via_rung) || free_here) {
+            && (obstacles.hdi_enabled || through_ok || free_here) {
             for layer in 0..obstacles.num_layers as u8 {
                 if layer == current.layer {
                     continue;
                 }
                 if router.layer_forbidden(layer as usize) {
                     continue; // FORBIDDEN LAYER: never end a via here
+                }
+                if obstacles.hdi_enabled && !free_here
+                    && obstacles.is_hdi_transition_blocked(current.gx, current.gy, current.layer, layer, self.opts.via_rung) {
+                    continue;
                 }
 
                 // Check if destination layer is blocked at this position
@@ -959,7 +972,7 @@ impl GridSearch {
                     }
                     self.store.relax(current.gx, current.gy, layer, new_g, current_idx, current_steps);
                     // Track via positions (only real vias, not free vias at through-holes)
-                    if self.opts.via_exclusion_radius > 0 {
+                    if track_vias {
                         if free_here {
                             self.path_vias.insert(neighbor_key, current_vias.clone());
                         } else {

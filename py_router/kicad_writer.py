@@ -355,7 +355,8 @@ def prevailing_via_protection_in_text(content: str) -> Optional[dict]:
 
 def generate_via_sexpr(x: float, y: float, size: float, drill: float,
                        layers: List[str], net_id: int, free: bool = False,
-                       net_name: str = None, tenting_attrs: dict = None) -> str:
+                       net_name: str = None, tenting_attrs: dict = None,
+                       via_type: str = "through") -> str:
     """Generate KiCad S-expression for a via.
 
     Args:
@@ -365,13 +366,15 @@ def generate_via_sexpr(x: float, y: float, size: float, drill: float,
             (Via.tenting_attrs). Pass it for any via that already existed so a
             ripped-and-re-placed via keeps its real tenting/plugging/filling
             instead of being re-stamped with front+back tenting (#489 §8).
+        via_type: "through" (default), "blind" (incl. buried core vias), or "micro".
     """
     layers_str = '" "'.join(layers)
     free_str = "\n\t\t(free yes)" if free else ""
     net_str = f'(net "{_escape_net_name(net_name)}")' if net_name is not None else f'(net {net_id})'
     # KiCad 10 adds structured tenting/covering/plugging fields after layers
     tenting_str = via_protection_sexpr(tenting_attrs, net_name)
-    return f'''	(via
+    type_tok = f" {via_type}" if via_type in ("micro", "blind") else ""
+    return f'''	(via{type_tok}
 		(at {x:.6f} {y:.6f})
 		(size {size})
 		(drill {drill})

@@ -57,6 +57,25 @@ def get_stub_info(pcb_data: PCBData, net_id: int, stub_x: float, stub_y: float,
     if not segments:
         return None
 
+    # Protect HDI micro/blind-terminated stubs: moving a stub connected to a
+    # partial-span via would detach it from that via's copper span (leaving it
+    # open/dangling).
+    seg_endpoints = []
+    for seg in segments:
+        seg_endpoints.append((seg.start_x, seg.start_y))
+        seg_endpoints.append((seg.end_x, seg.end_y))
+    for via in pcb_data.vias:
+        if via.net_id != net_id:
+            continue
+        vtype = getattr(via, 'via_type', 'through')
+        lys = via.layers or []
+        is_partial = (vtype != 'through') or (bool(lys) and not ('F.Cu' in lys and 'B.Cu' in lys))
+        if not is_partial:
+            continue
+        for ex, ey in seg_endpoints:
+            if math.hypot(via.x - ex, via.y - ey) < tolerance:
+                return None
+
     # Find the pad this stub connects to
     net_pads = pcb_data.pads_by_net.get(net_id, [])
     if not net_pads:

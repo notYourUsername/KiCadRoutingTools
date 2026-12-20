@@ -56,11 +56,13 @@ from net_queries import (
 )
 from impedance import calculate_layer_widths_for_impedance, print_impedance_routing_plan
 from obstacle_map import (
-    build_base_obstacle_map, add_net_stubs_as_obstacles, add_net_pads_as_obstacles,
+    build_base_obstacle_map, populate_hdi_via_maps, add_net_stubs_as_obstacles, add_net_pads_as_obstacles,
     add_net_vias_as_obstacles, add_same_net_via_clearance,
     get_net_bounds,
-    draw_exclusion_zones_debug, add_vias_list_as_obstacles, add_segments_list_as_obstacles
+    draw_exclusion_zones_debug, add_vias_list_as_obstacles, add_segments_list_as_obstacles,
+    resolve_power_zone_patterns, count_matching_power_zones
 )
+from hdi_snap import snap_concentric_hdi_microvias
 from obstacle_costs import (
     add_stub_proximity_costs, compute_track_proximity_for_net,
     merge_track_proximity_costs, add_cross_layer_tracks
@@ -289,6 +291,30 @@ def _plane_finalize_active() -> bool:
     return _PLANE_FINALIZE_DEPTH > 0
 
 
+def _resolve_rip_preexisting(
+    rip_preexisting: Optional[bool],
+    keep_input_copper: bool,
+    environ: Optional[Dict[str, str]] = None,
+) -> Tuple[bool, Optional[str]]:
+    """Decide whether pre-existing unprotected nets are registered as rip candidates.
+
+    When `keep_input_copper=True` and `KICAD_RIP_PREEXISTING` is NOT explicitly set
+    in the environment (and `rip_preexisting is None`), default to False so staged
+    routing passes never rip copper authored by earlier stages.
+    """
+    if rip_preexisting is not None:
+        return bool(rip_preexisting), None
+    env = os.environ if environ is None else environ
+    if 'KICAD_RIP_PREEXISTING' in env:
+        return env.get('KICAD_RIP_PREEXISTING', '1') != '0', None
+    if keep_input_copper:
+        return False, (
+            "keep_input_copper=True: defaulting KICAD_RIP_PREEXISTING=0 "
+            "(set KICAD_RIP_PREEXISTING=1 to override)"
+        )
+    return True, None
+
+
 def batch_route(input_file: str, output_file: str, net_names: List[str],
                 layers: List[str] = None,
                 bga_exclusion_zones: Optional[List[Tuple[float, float, float, float]]] = None,
@@ -423,7 +449,12 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 # places and same-net SMD pads. None (default) -> auto-read
                 # the persisted .kicad_pro record; > 0 activates (and is
                 # persisted for later chain steps); 0 / -1 explicitly OFF.
-                same_net_pad_clearance: Optional[float] = None) -> Tuple[int, int, float]:
+                same_net_pad_clearance: Optional[float] = None,
+                hdi_1n1: bool = False,
+                microvia_size: float = 0.25,
+                microvia_drill: float = 0.10,
+                protect_power_zones: Optional[List[str]] = None,
+                protect_power_zones_margin: float = 0.07) -> Tuple[int, int, float]:
     """
     Route single-ended nets using the Rust router.
 
@@ -905,6 +936,15 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     config_kwargs['power_tap_neckdown'] = power_tap_neckdown
     config_kwargs['neckdown_length'] = neckdown_length
     config_kwargs['neckdown_taper_length'] = neckdown_taper_length
+    config_kwargs['hdi_1n1'] = hdi_1n1
+    config_kwargs['microvia_size'] = microvia_size
+    config_kwargs['microvia_drill'] = microvia_drill
+    config_kwargs['board_copper_layers'] = list(
+        getattr(pcb_data.board_info, 'copper_layers', None) or []
+    )
+    if protect_power_zones:
+        config_kwargs['protect_power_zones'] = list(protect_power_zones)
+    config_kwargs['protect_power_zones_margin'] = protect_power_zones_margin
     if direction_order is not None:
         config_kwargs['direction_order'] = direction_order
     if layer_widths:
@@ -1569,9 +1609,12 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # unrecoverable victims were term3_ecp5's +1V1//PF37+//PE26+ opens.
     # The sub-run falls back to hinted #103 authority only (explicitly
     # ripped nets join its routing scope as first-class targets).
-    if (rip_preexisting
-            if rip_preexisting is not None
-            else os.environ.get('KICAD_RIP_PREEXISTING', '1') != '0'):
+    _do_rip_preexisting, _rip_preexisting_msg = _resolve_rip_preexisting(
+        rip_preexisting, keep_input_copper
+    )
+    if _rip_preexisting_msg:
+        print(_rip_preexisting_msg)
+    if _do_rip_preexisting:
         from net_queries import split_net_patterns, net_pattern_matches
         _pe_to_route = set(all_net_ids_to_route)
         _pe_zone_nids = {z.net_id for z in pcb_data.zones}
@@ -1693,6 +1736,19 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         static_base=not env_knobs.NO_STATIC_BASE,
         # #556: sub-phase progress so the GUI bar moves during the build
         progress_callback=progress_callback)
+    if config.hdi_1n1:
+        populate_hdi_via_maps(base_obstacles, pcb_data, config, GridCoord(config.grid_step),
+                              excluded_net_ids=base_map_exclusions)
+        print(f"HDI 1+N+1 mode enabled (microvia {config.microvia_size}/{config.microvia_drill} mm, "
+              f"buried/core via {config.via_size}/{config.via_drill} mm)")
+    if config.protect_power_zones:
+        _pz_matched = count_matching_power_zones(
+            pcb_data, config.protect_power_zones, layers=config.layers,
+            exclude_net_ids=set(base_map_exclusions)
+        )
+        print(f"Power-zone protection: {len(config.protect_power_zones)} pattern(s), "
+              f"{_pz_matched} matching copper zone(s) protected "
+              f"(margin={config.protect_power_zones_margin}mm)")
 
     base_elapsed = time.time() - base_start
     print(f"Base obstacle map built in {base_elapsed:.2f}s")
@@ -3279,6 +3335,28 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         pass
     print(f"JSON_SUMMARY: {json.dumps(summary)}")
 
+    # Snap slightly off-center HDI microvias concentrically onto same-net buried core vias
+    if config.hdi_1n1:
+        _cu_layers = getattr(pcb_data.board_info, 'copper_layers', None) or config.layers
+        _new_vias = [v for r in results for v in r.get('new_vias', ())]
+        if all_swap_vias:
+            _new_vias.extend(all_swap_vias)
+        _new_segs = [s for r in results for s in r.get('new_segments', ())]
+        if all_swap_segments:
+            _new_segs.extend(all_swap_segments)
+        _all_target_vias = list(pcb_data.vias)
+        _seen_vid = {id(v) for v in _all_target_vias}
+        for _v in _new_vias:
+            if id(_v) not in _seen_vid:
+                _all_target_vias.append(_v)
+                _seen_vid.add(id(_v))
+        _snap_stats = snap_concentric_hdi_microvias(
+            _new_vias, _new_segs, _cu_layers, target_vias=_all_target_vias
+        )
+        if _snap_stats['snapped_vias'] > 0:
+            print(f"HDI concentric snap: snapped {_snap_stats['snapped_vias']} microvia(s) "
+                  f"and moved {_snap_stats['moved_endpoints']} segment endpoint(s)")
+
     # Write output file or return results for direct application
     if return_results:
         # Return results data for direct application (e.g., KiCad plugin).
@@ -3428,6 +3506,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                                 via_drill=config.via_drill,
                                 grid_step=config.grid_step,
                                 layers=list(config.layers),
+                                board_copper_layers=list(
+                                    getattr(config, 'board_copper_layers', None) or []
+                                ),
                                 layer_costs=(list(config.layer_costs)
                                              if getattr(config,
                                                         'layer_costs',
@@ -3970,6 +4051,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     via_size=config.via_size, via_drill=config.via_drill,
                     grid_step=config.grid_step,
                     layers=list(config.layers),
+                    board_copper_layers=list(
+                        getattr(config, 'board_copper_layers', None) or []
+                    ),
                     layer_costs=(list(config.layer_costs)
                                  if getattr(config, 'layer_costs', None)
                                  else []),
@@ -4988,6 +5072,12 @@ For differential pair routing, use route_diff.py:
     parser.add_argument("--via-drill", type=float, default=None,
                         help="Via drill size in mm. Default: the board's Default net-class "
                              f"via_drill (sibling .kicad_pro), else {defaults.VIA_DRILL}.")
+    parser.add_argument("--hdi-1n1", action="store_true", default=False,
+                        help="Enable opt-in 1+N+1 HDI blind laser microvia + buried core via routing.")
+    parser.add_argument("--microvia-size", type=float, default=0.25,
+                        help="Blind laser microvia outer diameter in mm for --hdi-1n1 (default: 0.25).")
+    parser.add_argument("--microvia-drill", type=float, default=0.10,
+                        help="Blind laser microvia drill diameter in mm for --hdi-1n1 (default: 0.10).")
     parser.add_argument("--net-clearances", metavar="JSON", default=None,
                         help="Explicit override for the cross-class clearance map: a JSON object "
                              "mapping net name -> that net's net-class clearance in mm. When OMITTED, "
@@ -5052,6 +5142,12 @@ For differential pair routing, use route_diff.py:
                         help="Keep routed tracks out of one or more polygons drawn on a User layer (issue #27)")
     parser.add_argument("--keepout-layer", type=str, default=defaults.KEEPOUT_LAYER,
                         help=f"User layer the keepout polygons are drawn on (default: {defaults.KEEPOUT_LAYER})")
+    parser.add_argument("--protect-power-zones", nargs="*", default=None,
+                        help="Net names/globs whose copper zones are protected as track-only keepouts")
+    parser.add_argument("--protect-power-zones-plan", type=str, default=None,
+                        help="Path to plan.json; loads current.nets keys as protected power zone net names")
+    parser.add_argument("--protect-power-zones-margin", type=float, default=0.07,
+                        help="Margin (mm) outside protected power zone polygons (default: 0.07)")
     parser.add_argument("--proximity-heuristic-factor", type=float,
                         default=defaults.PROXIMITY_HEURISTIC_FACTOR,
                         help=f"Factor for proximity heuristic estimation (default: {defaults.PROXIMITY_HEURISTIC_FACTOR}, higher=faster but may find suboptimal paths)")
@@ -5110,6 +5206,8 @@ For differential pair routing, use route_diff.py:
                              "or checks must still see verbatim - including stubs of nets this "
                              "run FAILED to route. Default: off (issue #84 semantics: dead "
                              "input stubs on in-scope nets are swept).")
+    parser.add_argument("--no-final-reconcile", action="store_true", default=False,
+                        help="Skip end-of-run board-wide reconciliation sub-run (recommended for scoped multi-stage passes).")
 
     # Length matching options
     parser.add_argument("--length-match-group", action="append", nargs="+", dest="length_match_groups",
@@ -5462,6 +5560,9 @@ For differential pair routing, use route_diff.py:
                 smoothing=args.smoothing,
                 via_size=args.via_size,
                 via_drill=args.via_drill,
+                hdi_1n1=args.hdi_1n1,
+                microvia_size=args.microvia_size,
+                microvia_drill=args.microvia_drill,
                 grid_step=args.grid_step,
                 via_cost=args.via_cost,
                 max_iterations=args.max_iterations,
@@ -5479,6 +5580,10 @@ For differential pair routing, use route_diff.py:
                 guide_corridor_spacing=args.guide_corridor_spacing,
                 keepout_enabled=args.keepout,
                 keepout_layer=args.keepout_layer,
+                protect_power_zones=resolve_power_zone_patterns(
+                    args.protect_power_zones, args.protect_power_zones_plan
+                ),
+                protect_power_zones_margin=args.protect_power_zones_margin,
                 proximity_heuristic_factor=args.proximity_heuristic_factor,
                 stub_proximity_radius=args.stub_proximity_radius,
                 stub_proximity_cost=args.stub_proximity_cost,
@@ -5519,7 +5624,8 @@ For differential pair routing, use route_diff.py:
                 schematic_dir=args.schematic_dir,
                 layer_costs=args.layer_costs,
                 add_teardrops=args.add_teardrops,
-                collect_stats=args.stats)
+                collect_stats=args.stats,
+                final_reconcile=not args.no_final_reconcile)
 
     # #600: when the improvement gate reverted the output, it IS the input
     # board -- byte for byte, siblings included. Every post-pass below must

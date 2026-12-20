@@ -4665,13 +4665,14 @@ def nudge_grazing_vias(results, pcb_data: PCBData, scope_net_ids=None,
 
     def copper_flagged(v):
         """Cheap numpy prefilter: via body sub-clearance to any foreign copper."""
+        from kicad_parser import via_layer_span
         eff = eff_clr(v.net_id)
         thr = eff + v.size / 2.0 - 1e-4
-        if _seg_foreign_via_dist(pcb_data, v.net_id, v.x, v.y, v.x, v.y,
-                                 copper_layers[0], base_clearance=eff,
-                                 net_clearances=net_clearances) < thr:
-            return True
-        for lyr in copper_layers:
+        for lyr in via_layer_span(v, copper_layers):
+            if _seg_foreign_via_dist(pcb_data, v.net_id, v.x, v.y, v.x, v.y,
+                                     lyr, base_clearance=eff,
+                                     net_clearances=net_clearances) < thr:
+                return True
             if _seg_foreign_seg_dist(pcb_data, v.net_id, v.x, v.y, v.x, v.y,
                                      lyr, base_clearance=eff,
                                      net_clearances=net_clearances) < thr:

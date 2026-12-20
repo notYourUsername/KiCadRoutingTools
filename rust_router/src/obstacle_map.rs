@@ -258,6 +258,18 @@ pub struct GridObstacleMap {
     /// Free via positions: positions where layer changes have zero cost
     /// (e.g., through-hole pads on the same net - reuse existing holes instead of adding vias)
     pub free_via_positions: FxHashSet<u64>,
+    /// Opt-in 1+N+1 HDI blind/buried/microvia mode (default false = legacy through-via only).
+    #[pyo3(get)]
+    pub hdi_enabled: bool,
+    pub hdi_top_idx: u8,
+    pub hdi_in_top_idx: u8,
+    pub hdi_in_bot_idx: u8,
+    pub hdi_bot_idx: u8,
+    pub hdi_buried_mask: u32,
+    pub hdi_stagger_sq: i64,
+    pub blocked_vias_micro_top: FxHashMap<u64, u16>,
+    pub blocked_vias_micro_bot: FxHashMap<u64, u16>,
+    pub blocked_vias_buried: FxHashMap<u64, u16>,
 }
 
 #[pymethods]
@@ -283,6 +295,16 @@ impl GridObstacleMap {
             endpoint_exempt_positions: Vec::new(),
             endpoint_exempt_radius: 0,
             free_via_positions: FxHashSet::default(),
+            hdi_enabled: false,
+            hdi_top_idx: 0,
+            hdi_in_top_idx: 1,
+            hdi_in_bot_idx: num_layers.saturating_sub(2) as u8,
+            hdi_bot_idx: num_layers.saturating_sub(1) as u8,
+            hdi_buried_mask: 0,
+            hdi_stagger_sq: 0,
+            blocked_vias_micro_top: FxHashMap::default(),
+            blocked_vias_micro_bot: FxHashMap::default(),
+            blocked_vias_buried: FxHashMap::default(),
         }
     }
 
@@ -340,6 +362,16 @@ impl GridObstacleMap {
             endpoint_exempt_positions: self.endpoint_exempt_positions.clone(),
             endpoint_exempt_radius: self.endpoint_exempt_radius,
             free_via_positions: self.free_via_positions.clone(),
+            hdi_enabled: self.hdi_enabled,
+            hdi_top_idx: self.hdi_top_idx,
+            hdi_in_top_idx: self.hdi_in_top_idx,
+            hdi_in_bot_idx: self.hdi_in_bot_idx,
+            hdi_bot_idx: self.hdi_bot_idx,
+            hdi_buried_mask: self.hdi_buried_mask,
+            hdi_stagger_sq: self.hdi_stagger_sq,
+            blocked_vias_micro_top: self.blocked_vias_micro_top.clone(),
+            blocked_vias_micro_bot: self.blocked_vias_micro_bot.clone(),
+            blocked_vias_buried: self.blocked_vias_buried.clone(),
         }
     }
 
@@ -367,7 +399,124 @@ impl GridObstacleMap {
             endpoint_exempt_positions: self.endpoint_exempt_positions.clone(),
             endpoint_exempt_radius: self.endpoint_exempt_radius,
             free_via_positions: self.free_via_positions.clone(),
+            hdi_enabled: self.hdi_enabled,
+            hdi_top_idx: self.hdi_top_idx,
+            hdi_in_top_idx: self.hdi_in_top_idx,
+            hdi_in_bot_idx: self.hdi_in_bot_idx,
+            hdi_bot_idx: self.hdi_bot_idx,
+            hdi_buried_mask: self.hdi_buried_mask,
+            hdi_stagger_sq: self.hdi_stagger_sq,
+            blocked_vias_micro_top: self.blocked_vias_micro_top.clone(),
+            blocked_vias_micro_bot: self.blocked_vias_micro_bot.clone(),
+            blocked_vias_buried: self.blocked_vias_buried.clone(),
         }
+    }
+
+    /// Enable or disable 1+N+1 HDI layer-span-aware via legality.
+    #[pyo3(signature = (enabled, top_idx, in_top_idx, in_bot_idx, bot_idx, buried_mask, stagger_sq=0))]
+    pub fn set_hdi_mode(
+        &mut self,
+        enabled: bool,
+        top_idx: u8,
+        in_top_idx: u8,
+        in_bot_idx: u8,
+        bot_idx: u8,
+        buried_mask: u32,
+        stagger_sq: i64,
+    ) {
+        self.hdi_enabled = enabled;
+        self.hdi_top_idx = top_idx;
+        self.hdi_in_top_idx = in_top_idx;
+        self.hdi_in_bot_idx = in_bot_idx;
+        self.hdi_bot_idx = bot_idx;
+        self.hdi_buried_mask = buried_mask;
+        self.hdi_stagger_sq = stagger_sq;
+    }
+
+    pub fn add_blocked_vias_micro_top_batch(&mut self, vias: PyReadonlyArray2<i32>) {
+        for row in vias.as_array().rows() {
+            *self.blocked_vias_micro_top.entry(pack_xy(row[0], row[1])).or_insert(0) += 1;
+        }
+    }
+
+    pub fn remove_blocked_vias_micro_top_batch(&mut self, vias: PyReadonlyArray2<i32>) {
+        for row in vias.as_array().rows() {
+            let key = pack_xy(row[0], row[1]);
+            if let Some(c) = self.blocked_vias_micro_top.get_mut(&key) {
+                if *c > 1 { *c -= 1; } else { self.blocked_vias_micro_top.remove(&key); }
+            }
+        }
+    }
+
+    pub fn add_blocked_vias_micro_bot_batch(&mut self, vias: PyReadonlyArray2<i32>) {
+        for row in vias.as_array().rows() {
+            *self.blocked_vias_micro_bot.entry(pack_xy(row[0], row[1])).or_insert(0) += 1;
+        }
+    }
+
+    pub fn remove_blocked_vias_micro_bot_batch(&mut self, vias: PyReadonlyArray2<i32>) {
+        for row in vias.as_array().rows() {
+            let key = pack_xy(row[0], row[1]);
+            if let Some(c) = self.blocked_vias_micro_bot.get_mut(&key) {
+                if *c > 1 { *c -= 1; } else { self.blocked_vias_micro_bot.remove(&key); }
+            }
+        }
+    }
+
+    pub fn add_blocked_vias_buried_batch(&mut self, vias: PyReadonlyArray2<i32>) {
+        for row in vias.as_array().rows() {
+            *self.blocked_vias_buried.entry(pack_xy(row[0], row[1])).or_insert(0) += 1;
+        }
+    }
+
+    pub fn remove_blocked_vias_buried_batch(&mut self, vias: PyReadonlyArray2<i32>) {
+        for row in vias.as_array().rows() {
+            let key = pack_xy(row[0], row[1]);
+            if let Some(c) = self.blocked_vias_buried.get_mut(&key) {
+                if *c > 1 { *c -= 1; } else { self.blocked_vias_buried.remove(&key); }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_micro_top_blocked(&self, gx: i32, gy: i32) -> bool {
+        let key = pack_xy(gx, gy);
+        self.blocked_vias_micro_top.contains_key(&key)
+    }
+
+    #[inline]
+    pub fn is_micro_bot_blocked(&self, gx: i32, gy: i32) -> bool {
+        let key = pack_xy(gx, gy);
+        self.blocked_vias_micro_bot.contains_key(&key)
+    }
+
+    #[inline]
+    pub fn is_buried_blocked(&self, gx: i32, gy: i32) -> bool {
+        let key = pack_xy(gx, gy);
+        self.blocked_vias_buried.contains_key(&key)
+    }
+
+    #[inline]
+    pub fn is_hdi_transition_blocked(&self, gx: i32, gy: i32, from_layer: u8, to_layer: u8, rung: usize) -> bool {
+        let (a, b) = (from_layer, to_layer);
+        if self.hdi_top_idx != u8::MAX && self.hdi_in_top_idx != u8::MAX
+            && ((a == self.hdi_top_idx && b == self.hdi_in_top_idx)
+                || (a == self.hdi_in_top_idx && b == self.hdi_top_idx))
+        {
+            return self.is_micro_top_blocked(gx, gy);
+        }
+        if self.hdi_bot_idx != u8::MAX && self.hdi_in_bot_idx != u8::MAX
+            && ((a == self.hdi_bot_idx && b == self.hdi_in_bot_idx)
+                || (a == self.hdi_in_bot_idx && b == self.hdi_bot_idx))
+        {
+            return self.is_micro_bot_blocked(gx, gy);
+        }
+        if ((self.hdi_buried_mask >> (a as u32)) & 1) != 0
+            && ((self.hdi_buried_mask >> (b as u32)) & 1) != 0
+        {
+            return self.is_buried_blocked(gx, gy);
+        }
+        self.is_via_blocked_rung(gx, gy, rung)
     }
 
     /// Get memory statistics for this obstacle map

@@ -14,7 +14,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from terminal_colors import YELLOW, GREEN, RESET
 
 from dataclasses import replace
-from kicad_parser import PCBData, Segment, Via, pad_is_plated_through
+from kicad_parser import PCBData, Segment, Via, pad_is_plated_through, sort_copper_layers, via_layer_span
 from routing_config import GridRouteConfig, GridCoord
 from routing_utils import build_layer_map, pad_rect_halfspan
 from connectivity import (
@@ -329,12 +329,14 @@ def _foreign_seg_arrays(pcb_data, layer):
     Counts alone go stale across rip-reroute (#339: a ripped net re-adds the SAME
     number of segments at new coordinates -- cynthion's refit judged a via against
     MEZZANINE5's OLD track), so the tail elements' geometry joins the signature."""
+    cu = sort_copper_layers(getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None) or [])
     segs, vias = pcb_data.segments, pcb_data.vias
     tail = segs[-1] if segs else None
     vtail = vias[-1] if vias else None
-    sig = (len(segs), len(vias),
+    sig = (len(segs), len(vias), len(cu),
            (tail.start_x, tail.start_y, tail.end_x, tail.net_id) if tail is not None else None,
-           (vtail.x, vtail.y, vtail.net_id) if vtail is not None else None)
+           (vtail.x, vtail.y, vtail.net_id, getattr(vtail, 'via_type', 'through'),
+            tuple(getattr(vtail, 'layers', ()) or ())) if vtail is not None else None)
     cache = getattr(pcb_data, '_foreign_seg_arr_cache', None)
     if cache is None or cache[0] != sig:
         cache = (sig, {})
@@ -348,9 +350,10 @@ def _foreign_seg_arrays(pcb_data, layer):
                 nid.append(s.net_id); ax.append(s.start_x); ay.append(s.start_y)
                 bx.append(s.end_x); by.append(s.end_y)
                 hw.append((s.width if s.width > 0 else 0.0) / 2.0)
-        # A via spans its drilled layers; treat every via as present on this copper
-        # layer (a conservative over-approximation -- it only ever necks MORE).
+        # Only include vias whose physical span traverses `layer`.
         for v in pcb_data.vias:
+            if cu and layer not in via_layer_span(v, cu):
+                continue
             r = (v.size if getattr(v, 'size', 0) and v.size > 0 else 0.0) / 2.0
             nid.append(v.net_id); ax.append(v.x); ay.append(v.y)
             bx.append(v.x); by.append(v.y); hw.append(r)
@@ -410,25 +413,35 @@ def _seg_foreign_seg_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
     return float(np.min(dist))
 
 
-def _foreign_via_arrays(pcb_data):
-    """Cached (net_id, x, y, radius) numpy arrays for every via on the board. Vias
-    are treated as present on ALL layers (a through-hole conservative over-
-    approximation, matching the obstacle map / _foreign_seg_arrays). Rebuilt when
+def _foreign_via_arrays(pcb_data, layer=None):
+    """Cached (net_id, x, y, radius) numpy arrays for vias spanning `layer`
+    (or all vias when `layer` is None for legacy callers). Rebuilt when
     the via count OR tail via changes (count alone goes stale across rip-reroute,
     #339)."""
+    cu = sort_copper_layers(getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None) or [])
     vt = pcb_data.vias[-1] if pcb_data.vias else None
-    sig = (len(pcb_data.vias), (vt.x, vt.y, vt.net_id) if vt is not None else None)
+    sig = (len(pcb_data.vias), len(cu),
+           (vt.x, vt.y, vt.net_id, getattr(vt, 'via_type', 'through'),
+            tuple(getattr(vt, 'layers', ()) or ())) if vt is not None else None)
     cache = getattr(pcb_data, '_foreign_via_arr_cache', None)
     if cache is None or cache[0] != sig:
+        cache = (sig, {})
+        pcb_data._foreign_via_arr_cache = cache
+    per_layer = cache[1]
+    key = layer
+    arr = per_layer.get(key)
+    if arr is None:
         nids, cx, cy, rad = [], [], [], []
         for v in pcb_data.vias:
+            if layer is not None and cu and layer not in via_layer_span(v, cu):
+                continue
             nids.append(v.net_id)
             cx.append(v.x); cy.append(v.y)
             rad.append((v.size if getattr(v, 'size', 0) and v.size > 0 else 0.0) / 2.0)
-        cache = (sig, (np.asarray(nids, dtype=np.int64), np.asarray(cx, dtype=float),
-                       np.asarray(cy, dtype=float), np.asarray(rad, dtype=float)))
-        pcb_data._foreign_via_arr_cache = cache
-    return cache[1]
+        arr = (np.asarray(nids, dtype=np.int64), np.asarray(cx, dtype=float),
+               np.asarray(cy, dtype=float), np.asarray(rad, dtype=float))
+        per_layer[key] = arr
+    return arr
 
 
 def _seg_foreign_via_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
@@ -438,7 +451,7 @@ def _seg_foreign_via_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
     result (centreline inside the via) is returned as-is. #436: `net_clearances`
     subtracts each foreign via's netclass excess over `base_clearance` (see
     _seg_foreign_seg_dist)."""
-    nids, cx, cy, rad = _foreign_via_arrays(pcb_data)
+    nids, cx, cy, rad = _foreign_via_arrays(pcb_data, layer)
     if cx.size == 0:
         return 1e9
     R = _FOREIGN_PAD_WINDOW
@@ -573,11 +586,69 @@ def _unblock_via_refit(pcb_data, net_id, x, y, rec, config):
                                     base_clearance=clearance) < need:
                 ok = False
                 break
-        if ok and _seg_foreign_via_dist(pcb_data, net_id, x, y, x, y, layers[0] if layers else 'F.Cu') < need:
-            ok = False
+            if _seg_foreign_via_dist(pcb_data, net_id, x, y, x, y, layer) < need:
+                ok = False
+                break
         if ok:
             return (vs, dr)
     return None
+
+
+def _make_transition_via(x, y, layer1_name, layer2_name, net_id, config,
+                         pcb_data=None, vsz=None, vdr=None):
+    """Create a layer-transition Via honoring 1+N+1 HDI span rules when enabled.
+
+    When ``config.hdi_1n1`` is True and the stackup has >= 4 copper layers:
+      - ``(copper[0], copper[1])`` -> blind laser ``micro`` via
+      - ``(copper[-2], copper[-1])`` -> blind laser ``micro`` via
+      - any pair strictly inside ``copper[1:-1]`` -> ``blind`` buried core via
+        spanning ``[copper[1], copper[-2]]``
+    Otherwise falls back to legacy through-hole ``Via`` (``F.Cu`` .. ``B.Cu``).
+    """
+    _sz = config.via_size if vsz is None else vsz
+    _dr = config.via_drill if vdr is None else vdr
+    if getattr(config, 'hdi_1n1', False):
+        from kicad_parser import sort_copper_layers
+        board_info = getattr(pcb_data, 'board_info', None) if pcb_data is not None else None
+        copper = sort_copper_layers(getattr(board_info, 'copper_layers', None) or config.layers)
+        if len(copper) >= 4:
+            pair = {layer1_name, layer2_name}
+            if pair == {copper[0], copper[1]}:
+                return Via(
+                    x=x, y=y,
+                    size=getattr(config, 'microvia_size', 0.25),
+                    drill=getattr(config, 'microvia_drill', 0.10),
+                    layers=[copper[0], copper[1]],
+                    net_id=net_id,
+                    via_type="micro",
+                )
+            if pair == {copper[-2], copper[-1]}:
+                return Via(
+                    x=x, y=y,
+                    size=getattr(config, 'microvia_size', 0.25),
+                    drill=getattr(config, 'microvia_drill', 0.10),
+                    layers=[copper[-2], copper[-1]],
+                    net_id=net_id,
+                    via_type="micro",
+                )
+            inner = set(copper[1:-1])
+            if layer1_name in inner and layer2_name in inner:
+                return Via(
+                    x=x, y=y,
+                    size=_sz,
+                    drill=_dr,
+                    layers=[copper[1], copper[-2]],
+                    net_id=net_id,
+                    via_type="blind",
+                )
+    return Via(
+        x=x, y=y,
+        size=_sz,
+        drill=_dr,
+        layers=["F.Cu", "B.Cu"],
+        net_id=net_id,
+        via_type="through",
+    )
 
 
 def _emit_via_size(pcb_data, gx, gy, config, net_id=None, x=None, y=None):
@@ -1881,12 +1952,9 @@ def route_net_with_obstacles(pcb_data: PCBData, net_id: int, config: GridRouteCo
             if (gx1, gy1) not in through_hole_positions:
                 _vsz, _vdr = _emit_via_size(pcb_data, gx1, gy1, config,
                                             net_id=net_id, x=x1, y=y1)
-                via = Via(
-                    x=x1, y=y1,
-                    size=_vsz,
-                    drill=_vdr,
-                    layers=["F.Cu", "B.Cu"],  # Always through-hole
-                    net_id=net_id
+                via = _make_transition_via(
+                    x1, y1, layer_names[layer1], layer_names[layer2],
+                    net_id, config, pcb_data=pcb_data, vsz=_vsz, vdr=_vdr
                 )
                 new_vias.append(via)
         else:
@@ -2951,7 +3019,10 @@ def _pad_all_layer_reach(pcb_data: PCBData, pad_obj) -> bool:
     for v in pcb_data.vias:
         if v.net_id == nid and \
                 math.hypot(v.x - px, v.y - py) <= (v.size or 0) / 2 + 1e-3:
-            return True
+            vtype = getattr(v, 'via_type', 'through') or 'through'
+            vlys = v.layers or []
+            if vtype == 'through' and (not vlys or ('F.Cu' in vlys and 'B.Cu' in vlys)):
+                return True
     return False
 
 
@@ -3465,8 +3536,9 @@ def route_multipoint_main(
             # islands' cells existed only on one layer, so the route paid a
             # fresh via to reach copper the island already spans.
             _vs = _vias_by_comp.get(_cid, [])
-            _pts = get_all_segment_tap_points(_segs, coord, layer_names,
-                                              vias=_vs)
+            _pts = get_all_segment_tap_points(
+                _segs, coord, layer_names, vias=_vs,
+                copper_layers=getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None))
             # Keyed by cell, valued by the OWNER float point of that cell --
             # the conversion below welds the route to the owner of the cell
             # the router actually launched from (Phase 3's tap_point_map
@@ -3981,14 +4053,15 @@ def get_all_segment_tap_points(
     segments: List[Segment],
     coord: GridCoord,
     layer_names: List[str],
-    vias: List = None
+    vias: List = None,
+    copper_layers: List[str] = None,
 ) -> List[Tuple[int, int, int, float, float]]:
     """
     Get all grid points along existing segments and vias as potential tap sources.
 
     Returns list of (gx, gy, layer_idx, orig_x, orig_y) for each point.
     Points are sampled at grid resolution along each segment.
-    Vias are added on ALL layers (they connect all copper layers).
+    Vias are added strictly on the layers in their physical span.
     Sorted by grid coordinates for deterministic iteration.
     """
     # Use dict keyed by (gx, gy, layer_idx) to deduplicate while keeping original coords
@@ -3996,7 +4069,9 @@ def get_all_segment_tap_points(
     layer_map = build_layer_map(layer_names)
 
     for seg in segments:
-        layer_idx = layer_map.get(seg.layer, 0)
+        layer_idx = layer_map.get(seg.layer)
+        if layer_idx is None:
+            continue
 
         # Sample points along the segment at grid resolution
         dx = seg.end_x - seg.start_x
@@ -4021,11 +4096,15 @@ def get_all_segment_tap_points(
                 if key not in tap_points:
                     tap_points[key] = (x, y)
 
-    # Add vias on ALL layers (vias connect all copper layers)
+    # Add vias strictly on layers within their physical span (HDI-safe)
     if vias:
+        _cu = sort_copper_layers(copper_layers or layer_names)
         for via in vias:
             gx, gy = coord.to_grid(via.x, via.y)
-            for layer_idx in range(len(layer_names)):
+            _vspan = via_layer_span(via, _cu)
+            for layer_idx, lname in enumerate(layer_names):
+                if lname not in _vspan:
+                    continue
                 key = (gx, gy, layer_idx)
                 if key not in tap_points:
                     tap_points[key] = (via.x, via.y)
@@ -4136,7 +4215,10 @@ def _route_multipoint_taps_impl(
     through_hole_positions = set(get_same_net_through_hole_positions(pcb_data, net_id, config))
     for _v in pcb_data.vias:
         if _v.net_id == net_id:
-            through_hole_positions.add(coord.to_grid(_v.x, _v.y))
+            _vt = getattr(_v, 'via_type', 'through') or 'through'
+            _vls = getattr(_v, 'layers', None) or ()
+            if _vt == 'through' and (not _vls or ('F.Cu' in _vls and 'B.Cu' in _vls)):
+                through_hole_positions.add(coord.to_grid(_v.x, _v.y))
 
     # In-progress vias (this net's main + earlier tap edges) are NOT yet in
     # pcb_data, so the per-net obstacle clone doesn't know about them. Register
@@ -4155,7 +4237,10 @@ def _route_multipoint_taps_impl(
 
     def _register_inprogress_via(v):
         vgx, vgy = coord.to_grid(v.x, v.y)
-        obstacles.add_free_via(vgx, vgy)
+        _vt = getattr(v, 'via_type', 'through') or 'through'
+        _vls = getattr(v, 'layers', None) or ()
+        if _vt == 'through' and (not _vls or ('F.Cu' in _vls and 'B.Cu' in _vls)):
+            obstacles.add_free_via(vgx, vgy)
         # Grow the ring by the via's sub-grid offset so a later same-net via keeps
         # the full spacing from this via's TRUE centre, not its rounded cell --
         # otherwise a fine-grid route drops a via a sub-cell too close (issue #70,
@@ -4205,8 +4290,9 @@ def _route_multipoint_taps_impl(
         get_terminal_component_info(pcb_data, net_id, pad_info)
     _p3_island_cells: Dict[int, Dict] = {}
     for _cid, _segs in _p3_segs_by_comp.items():
-        _pts = get_all_segment_tap_points(_segs, coord, layer_names,
-                                          vias=_p3_vias_by_comp.get(_cid, []))
+        _pts = get_all_segment_tap_points(
+            _segs, coord, layer_names, vias=_p3_vias_by_comp.get(_cid, []),
+            copper_layers=getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None))
         # Keyed by cell, valued by the OWNER float point (Phase 3's
         # tap_point_map / end-weld contract: weld to the owner of the cell
         # the router actually used, never to a distant anchor).
@@ -4357,7 +4443,8 @@ def _route_multipoint_taps_impl(
         # The router will find the shortest path from ANY of these points
         # Vias are included on ALL layers since they connect all copper layers
         all_tap_points = get_all_segment_tap_points(
-            all_segments, coord, layer_names, vias=all_vias)
+            all_segments, coord, layer_names, vias=all_vias,
+            copper_layers=getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None))
 
         # Always include the designated source pad position as a potential source
         # This is critical for zone-connected pads that have no segments to them yet
@@ -4680,7 +4767,10 @@ def _route_multipoint_taps_impl(
         # later edge changing layers at one of these cells reuses the via, and
         # block a hole-to-hole ring so a later edge can't drop a via beside it.
         for _v in vias:
-            through_hole_positions.add(coord.to_grid(_v.x, _v.y))
+            _vt = getattr(_v, 'via_type', 'through') or 'through'
+            _vls = getattr(_v, 'layers', None) or ()
+            if _vt == 'through' and (not _vls or ('F.Cu' in _vls and 'B.Cu' in _vls)):
+                through_hole_positions.add(coord.to_grid(_v.x, _v.y))
             _register_inprogress_via(_v)
 
         # Note: We don't add segments as obstacles since they're the same net
@@ -4954,12 +5044,9 @@ def _path_to_segments_vias(
                 vx, vy = coord.to_float(gx1, gy1)  # via stays on the grid cell
                 _vsz, _vdr = _emit_via_size(pcb_data, gx1, gy1, config,
                                             net_id=net_id, x=vx, y=vy)
-                via = Via(
-                    x=vx, y=vy,
-                    size=_vsz,
-                    drill=_vdr,
-                    layers=["F.Cu", "B.Cu"],  # Always through-hole
-                    net_id=net_id
+                via = _make_transition_via(
+                    vx, vy, layer_names[layer1], layer_names[layer2],
+                    net_id, config, pcb_data=pcb_data, vsz=_vsz, vdr=_vdr
                 )
                 vias.append(via)
         else:
